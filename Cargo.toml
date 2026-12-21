@@ -26,18 +26,19 @@ time = { version = "0.3", features = ["formatting"] }
 getrandom = "0.3"
 tempfile = "3"
 # nah is publish = false, so a git pin: our fork, which is nah v1.7.0 plus
-# decide_with_budget and num-bigint in place of the LGPL malachite crates.
+# decide_with_budget, num-bigint in place of the LGPL malachite crates, and
+# cheaper observation on Windows (branch callguard-roots).
 # Only callguard-nah depends on it.
-nah-cli = { git = "https://github.com/lhns/nah", rev = "d9b6963a148912b655c533890ad34a5a5e85bbe3" }
-nah-proto = { git = "https://github.com/lhns/nah", rev = "d9b6963a148912b655c533890ad34a5a5e85bbe3" }
-nah-observe = { git = "https://github.com/lhns/nah", rev = "d9b6963a148912b655c533890ad34a5a5e85bbe3" }
+nah-cli = { git = "https://github.com/lhns/nah", rev = "1e59b3ca4e62b4b09f47235a0ec0f62968fffef5" }
+nah-proto = { git = "https://github.com/lhns/nah", rev = "1e59b3ca4e62b4b09f47235a0ec0f62968fffef5" }
+nah-observe = { git = "https://github.com/lhns/nah", rev = "1e59b3ca4e62b4b09f47235a0ec0f62968fffef5" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 # nah's own `[patch.crates-io]` does not carry over to its dependents.
 [patch.crates-io]
-gosyn = { git = "https://github.com/lhns/nah", rev = "d9b6963a148912b655c533890ad34a5a5e85bbe3" }
+gosyn = { git = "https://github.com/lhns/nah", rev = "1e59b3ca4e62b4b09f47235a0ec0f62968fffef5" }
 
 # Release binaries (release.yml). Not `panic = "abort"`: the crash design relies
 # on unwinding (a panic in the child is a crash the parent turns into a verdict).
