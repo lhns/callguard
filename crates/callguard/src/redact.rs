@@ -31,15 +31,25 @@ static WHOLE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// `prefix` then the secret: only the secret is replaced. The secret is group 2.
 static PREFIXED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-        r#"(?i)(\bauthorization:\s*(?:token|bearer|basic)\s+)([^\s'"]+)"#,
-        r#"(?i)(\bx-api-key:\s*)([^\s'"]+)"#,
-        r#"(?i)((?:api[_-]?key|token|secret|password|passwd)['"]?\s*[:=]\s*['"]?)([^\s'"]{8,})"#,
+        r#"(?i)(\bauthorization:\s*(?:token|bearer|basic)\s+)([^\s'"]+)()"#,
+        // A bearer token anywhere (`"Authorization": "Bearer …"` in code or JSON).
+        r#"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{16,})()"#,
+        r#"(?i)(\bx-api-key:\s*)([^\s'"]+)()"#,
+        // `password: x`, `"password":"x"`, `{\"token\":\"x\"}` (JSON inside a
+        // shell string), keystore and gradle names.
+        r#"(?i)((?:api[_-]?key|token|secret|password|passwd|passphrase|storepass|keypass|store_?password|key_?password)\\?['"]?\s*[:=]\s*\\?['"]?)([^\s'"\\]{6,})()"#,
+        // Gradle: `storePassword "android"`.
+        r#"(?i)(\b(?:store|key)Password\s+['"])([^'"]{4,})(['"])"#,
         // URL userinfo: https://user:SECRET@host
         r#"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:)([^@\s/'"]+)(@)"#,
-        // A secret passed as a flag: `--password gb0-pass-1234`, `--token=x`.
-        r#"(?i)((?:^|\s)--?(?:password|passwd|pass|token|secret|api-?key)(?:=|\s+)['"]?)([^\s'"]{4,})()"#,
-        // curl only: `socat -u UNIX-CONNECT:/x` is not a login.
-        r#"(\bcurl\b[^\n|;&]*?\s(?:-u|--user)[\s=]+['"]?[^\s:'"]+:)([^\s'"]+)"#,
+        // A secret passed as a flag: `--password x`, `--token=x`, keytool's
+        // `-storepass x` / `-keypass x`.
+        r#"(?i)((?:^|\s)--?(?:password|passwd|pass|passphrase|token|secret|api-?key|(?:src|dest)?storepass|(?:src|dest)?keypass)(?:=|\s+)['"]?)([^\s'"]{4,})()"#,
+        // MySQL's glued `-pSECRET` (a bare `-p` prompts).
+        r#"(\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n|;&]*?\s-p)([^\s'"]{3,})()"#,
+        // `-u user:SECRET`, curl's form and the same in a variable; not
+        // `socat -u UNIX-CONNECT:/path` or `date -u +%H:%M`.
+        r#"((?:^|[\s'"=])(?:-u|--user)[\s=]+['"]?[A-Za-z0-9._@-]+:)([^\s'"/][^\s'"]{3,})()"#,
     ]
     .map(re)
     .into()
@@ -78,9 +88,9 @@ pub fn redact(text: &str) -> String {
     // A 40-hex value is a token whatever its name (a git sha has no `NAME=`).
     let o = ASSIGN.replace_all(&s, |c: &Captures| {
         let value = &c[3];
-        // A named secret is masked from 8 characters: a short test password
-        // (`TPW='Pw-x1234'`) leaked through the earlier 24-character floor.
-        if is_hex40(value) || (value.len() >= 8 && SECRET_NAME.is_match(&c[1])) {
+        // A named secret is masked from 6 characters: short test passwords
+        // (`TPW='Pw-x1234'`, `PGPASSWORD=secret`) leaked through longer floors.
+        if is_hex40(value) || (value.len() >= 6 && SECRET_NAME.is_match(&c[1])) {
             format!("{}={}{MASK}", &c[1], &c[2])
         } else {
             c[0].to_owned()

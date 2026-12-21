@@ -154,3 +154,71 @@ fn secret_flags_are_masked() {
         "gh auth login --with-token"
     );
 }
+
+#[test]
+fn credential_shapes_found_in_the_shadow_log_are_masked() {
+    let cases = [
+        (
+            "keytool -genkey -keystore debug.keystore -storepass android -keypass android -alias k",
+            "keytool -genkey -keystore debug.keystore -storepass [REDACTED] -keypass [REDACTED] -alias k",
+        ),
+        (
+            "keytool -importkeystore -srcstorepass secret1 -deststorepass secret2",
+            "keytool -importkeystore -srcstorepass [REDACTED] -deststorepass [REDACTED]",
+        ),
+        (
+            "signingConfigs { debug { storePassword \"android\"; keyPassword \"android\" } }",
+            "signingConfigs { debug { storePassword \"[REDACTED]\"; keyPassword \"[REDACTED]\" } }",
+        ),
+        ("store_password=hunter22 ok", "store_password=[REDACTED] ok"),
+        (
+            "gpg --batch --passphrase s3cr3t-pp -d f",
+            "gpg --batch --passphrase [REDACTED] -d f",
+        ),
+        (
+            "PGPASSWORD=secret psql -h db",
+            "PGPASSWORD=[REDACTED] psql -h db",
+        ),
+        (
+            "mysql -uroot -pTopSecret1 db",
+            "mysql -uroot -p[REDACTED] db",
+        ),
+        ("mysql -u root -p db", "mysql -u root -p db"),
+        (
+            "git clone https://bob:pa55word@git.example.test/r.git",
+            "git clone https://bob:[REDACTED]@git.example.test/r.git",
+        ),
+        (
+            r#"fetch(u, {headers: {"Authorization": "Bearer abcdefghij0123456789abcdefghij0123456789abcd"}})"#,
+            r#"fetch(u, {headers: {"Authorization": "Bearer [REDACTED]"}})"#,
+        ),
+        (
+            "curl -s -u owner:Pw-x1234 https://h.test/api",
+            "curl -s -u owner:[REDACTED] https://h.test/api",
+        ),
+        (
+            "O='-u owner:Pw-x1234'; curl $O x",
+            "O='-u owner:[REDACTED]'; curl $O x",
+        ),
+        (
+            r#"echo {\"password\":\"hunter2x\"}"#,
+            r#"echo {\"password\":\"[REDACTED]\"}"#,
+        ),
+    ];
+    for (input, want) in cases {
+        assert_eq!(redact(input), want, "{input}");
+    }
+}
+
+#[test]
+fn credential_near_misses_stay() {
+    for t in [
+        "date -u +%H:%M:%S",
+        "socat -u UNIX-CONNECT:/var/run/qemu-server/132.serial0 -",
+        "mysql -u root -p db",
+        "git commit -m 'bearer of bad news'",
+        "KEY=abc",
+    ] {
+        assert_eq!(redact(t), t, "{t}");
+    }
+}
