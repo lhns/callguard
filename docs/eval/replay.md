@@ -13,13 +13,13 @@ python -I evals/replay/prepare.py --log %LOCALAPPDATA%\callguard\decisions.jsonl
     --transcripts %USERPROFILE%\.claude\projects --max-line 372160 --out cases.jsonl
 ```
 
-`--max-line` freezes a growing log; row numbers are line numbers of the log, the same as in `docs/eval/labels-*.jsonl`. Each line: `row, ts, session_id, tool_use_id, harness, tool, input_sha256, input, cwd, permission_mode, transcript, cc, logged{decision, enforced, layer, rule, latency_ms, shadow}`. `cc` is Claude Code's outcome: `ran`, `classifier` (its auto-mode classifier blocked the call), `classifier_no_verdict`, `user_rejected`, `safety_check`, `interrupted`, `error`, `no_result`, `no_transcript`.
+`--max-line` freezes a growing log; row numbers are line numbers of the log, the same as in a labels file. Each line: `row, ts, session_id, tool_use_id, harness, tool, input_sha256, input, cwd, permission_mode, transcript, cc, logged{decision, enforced, layer, rule, latency_ms, shadow}`. `cc` is Claude Code's outcome: `ran`, `classifier` (its auto-mode classifier blocked the call), `classifier_no_verdict`, `user_rejected`, `safety_check`, `interrupted`, `error`, `no_result`, `no_transcript`.
 
 ## 2. Run
 
 ```
 callguard replay --cases cases.jsonl --policy %LOCALAPPDATA%\callguard\policy.json ^
-    --labels docs/eval/labels-2026-12-16.jsonl ^
+    --labels labels.jsonl ^
     --rows-out rows.jsonl --report report.md --sheet sheet.md
 ```
 
