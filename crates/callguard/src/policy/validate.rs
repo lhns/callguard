@@ -39,7 +39,7 @@ pub(crate) fn unknown_enforce_ids(p: &Policy) -> Vec<String> {
         .filter(|id| {
             !(id.strip_prefix("nah:").is_some_and(|g| !g.is_empty())
                 || BUILTIN_IDS.contains(&id.as_str())
-                || id.as_str() == "self-protect-read"
+                || matches!(id.as_str(), "self-protect-read" | "self-protect-trust")
                 || p.rules.iter().any(|r| &r.id == *id)
                 || perms.iter().any(|l| l.contains(id)))
         })
