@@ -51,6 +51,10 @@ pub struct Options {
     pub log: LogTarget,
     /// The nah engine; `None` means a supervised child process.
     pub nah_engine: Option<Arc<dyn NahEngine>>,
+    /// The engine that runs in this process, used when the policy says
+    /// `nah.engine: "inprocess"` and `nah_engine` is unset. `None` keeps the
+    /// child process.
+    pub nah_inprocess: Option<Arc<dyn NahEngine>>,
     /// The clock; `None` means the system clock.
     pub now: Option<Arc<dyn Fn() -> SystemTime + Send + Sync>>,
     /// Extra files the self-protection rules guard, such as an explicit
@@ -263,13 +267,24 @@ impl Engine {
         };
         let logger = match log_path(&pol, &opts) {
             Ok(None) => None,
-            Ok(Some(p)) => Some(declog::Logger::new(&p)),
+            Ok(Some(p)) => {
+                let l = pol.log.clone().unwrap_or_default();
+                Some(
+                    declog::Logger::new(&p)
+                        .with_rotation(l.max_bytes.max(0) as u64, l.keep.max(0) as usize),
+                )
+            }
             Err(warning) => {
                 opts.warnings.push(warning);
                 None
             }
         };
-        let nah = opts.nah_engine.clone().unwrap_or_else(default_nah_engine);
+        let in_process = pol.nah.as_ref().is_some_and(policy::Nah::in_process);
+        let nah = opts
+            .nah_engine
+            .clone()
+            .or_else(|| opts.nah_inprocess.clone().filter(|_| in_process))
+            .unwrap_or_else(default_nah_engine);
         let rev = policy::rev(&pol);
         Ok(Engine {
             inner: Arc::new(Inner {
@@ -442,8 +457,12 @@ impl Inner {
         v.v = 1;
         v.id = new_id();
         v.policy_rev = self.rev.clone();
-        v.enforced =
-            out.layer_enforced && self.pol.mode != policy::MODE_SHADOW && v.layer != LAYER_NONE;
+        // A rule the system policy lists in `enforce` stays enforced in a
+        // shadow policy; every other verdict does not.
+        let listed = !v.rule.is_empty() && self.pol.enforce.contains(&v.rule);
+        v.enforced = out.layer_enforced
+            && v.layer != LAYER_NONE
+            && (self.pol.mode != policy::MODE_SHADOW || listed);
         v.warnings = self
             .opts
             .warnings
@@ -503,7 +522,10 @@ impl Inner {
             ent.reason = v.reason.clone();
         }
         if include_input {
-            ent.input = req.tool.input.clone();
+            // The log outlives the session and is read by people and tools:
+            // secrets in the input and the reason do not go in.
+            ent.reason = crate::redact::redact(&ent.reason);
+            ent.input = req.tool.input.as_deref().map(redact_input);
         }
         logger.append(&ent)
     }
@@ -656,7 +678,9 @@ impl Inner {
                         warns.extend(res.warnings.iter().cloned());
                         nah_res = Some(res);
                     } else {
-                        if !shadowed {
+                        // A guard listed in `enforce` stops the call even
+                        // while nah is shadowed.
+                        if !shadowed || self.pol.enforce.contains(&rule) {
                             let mut out = decided(Decision::Deny, LAYER_NAH, &rule, &res.reason);
                             out.warnings = warns;
                             out.warnings.extend(res.warnings);
@@ -1102,6 +1126,32 @@ impl Inner {
 
 /// SHA-256 of the input exactly as the harness sent it: the bytes are kept
 /// untouched from parse to hash, so the log ties to what the host ran.
+/// `input` with every string value run through `redact`. The input is kept as
+/// written when nothing changes, so the key order of a clean input survives.
+fn redact_input(input: &RawValue) -> Box<RawValue> {
+    fn walk(v: &mut serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::String(s) => {
+                let r = crate::redact::redact(s);
+                let changed = r != *s;
+                *s = r;
+                changed
+            }
+            serde_json::Value::Array(a) => a.iter_mut().fold(false, |c, x| walk(x) | c),
+            serde_json::Value::Object(m) => m.values_mut().fold(false, |c, x| walk(x) | c),
+            _ => false,
+        }
+    }
+    let kept = || input.to_owned();
+    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(input.get()) else {
+        return kept();
+    };
+    if !walk(&mut v) {
+        return kept();
+    }
+    serde_json::value::to_raw_value(&v).unwrap_or_else(|_| kept())
+}
+
 fn input_sha256(req: &Request) -> String {
     hex::encode(Sha256::digest(req.tool.input_str().as_bytes()))
 }

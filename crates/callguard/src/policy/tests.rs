@@ -525,11 +525,10 @@ fn default_rules_all_have_descriptions() {
 }
 
 #[test]
-fn nah_path_require_and_engine_are_refused_by_name() {
+fn nah_path_and_require_are_refused_by_name() {
     for (field, json) in [
         ("nah.path", r#""path":"/x/nah""#),
         ("nah.require", r#""require":true"#),
-        ("nah.engine", r#""engine":"wasm""#),
     ] {
         let sys = format!(r#"{{"policy_version":1,"nah":{{{json}}}}}"#);
         let (_d, o) = layers(&sys, "", "");
@@ -1439,4 +1438,61 @@ fn a_backends_key_appears_in_no_debug_json_or_rev_of_the_loaded_policy() {
     }
     let (_d2, o2) = with_backends(SYS, "", "", &BACKENDS.replace("SECRET", "OTHER"));
     assert_eq!(rev(&l.policy), rev(&load(&o2).unwrap().policy));
+}
+
+#[test]
+fn enforce_is_a_system_layer_key() {
+    let (_d, o) = layers(
+        r#"{"policy_version":1,"mode":"shadow","enforce":["git-force-push","rm-root","nah:git-history","typo-rule","Bash(rm:*)"],
+            "permissions":{"deny":["Bash(rm:*)"]}}"#,
+        r#"{"policy_version":1,"enforce":["user-rule"]}"#,
+        r#"{"policy_version":1,"enforce":["project-rule"]}"#,
+    );
+    let l = load(&o).unwrap();
+    assert_eq!(
+        l.policy.enforce,
+        [
+            "git-force-push",
+            "rm-root",
+            "nah:git-history",
+            "typo-rule",
+            "Bash(rm:*)"
+        ]
+    );
+    let w = l.warnings.join("\n");
+    assert_eq!(w.matches("enforce ignored").count(), 2, "{w}");
+    assert!(
+        w.contains("enforce: unknown rule \"typo-rule\" ignored"),
+        "{w}"
+    );
+    assert_eq!(w.matches("unknown rule").count(), 1, "{w}");
+}
+
+#[test]
+fn nah_engine_is_validated_and_system_only() {
+    let (_d, o) = layers(
+        r#"{"policy_version":1,"nah":{"engine":"inprocess"}}"#,
+        "",
+        r#"{"policy_version":1,"nah":{"engine":"child"}}"#,
+    );
+    let l = load(&o).unwrap();
+    assert!(
+        nah(&l.policy).in_process() && l.problems().is_empty(),
+        "{:?}",
+        l.problems()
+    );
+    assert!(
+        l.warnings.iter().any(|w| w.contains("nah.engine ignored")),
+        "{:?}",
+        l.warnings
+    );
+    let (_d, o) = layers(r#"{"policy_version":1,"nah":{"engine":"wasm"}}"#, "", "");
+    let l = load(&o).unwrap();
+    assert!(
+        l.problems()
+            .join(";")
+            .contains("nah.engine \"wasm\" must be child or inprocess"),
+        "{:?}",
+        l.problems()
+    );
 }

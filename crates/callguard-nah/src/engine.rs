@@ -1,9 +1,11 @@
 //! `nah_cli::decide_with` over nah-observe, behind callguard's `NahEngine`.
-//! It runs in the supervised child (`callguard::supervisor`), never in the
-//! process that answers the harness.
+//! [`RealEngine`] runs in the supervised child (`callguard::supervisor`);
+//! [`InProcessEngine`] runs in the hook process itself when the policy says
+//! `nah.engine: "inprocess"` (ADR 0011).
 
 use std::cell::RefCell;
 use std::path::Path;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use callguard::nah::{NahEngine, NahError, NahRequest, NahResult, NahVerdict};
@@ -29,15 +31,46 @@ pub struct RealEngine;
 
 impl NahEngine for RealEngine {
     fn decide(&self, req: &NahRequest) -> Result<NahResult, NahError> {
-        let req = req.clone();
-        let handle = std::thread::Builder::new()
-            .name("nah".into())
-            .stack_size(STACK_BYTES)
-            .spawn(move || decide_here(&req))
-            .map_err(|e| NahError::Failed(format!("cannot start the nah thread: {e}")))?;
-        handle
-            .join()
-            .map_err(|_| NahError::Crashed("nah panicked".into()))?
+        on_nah_thread(req, None)
+    }
+}
+
+/// nah in the hook process, within the request's deadline. A panic is a
+/// `Crashed`, a deadline a `Timeout` that leaves the thread running (the
+/// process exits right after the verdict). What the child gives and this does
+/// not: a stack overflow or a runaway allocation ends the whole hook, and no
+/// memory cap applies. Claude Code blocks the call when a hook with
+/// `onFailure: "block"` dies that way.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InProcessEngine;
+
+impl NahEngine for InProcessEngine {
+    fn decide(&self, req: &NahRequest) -> Result<NahResult, NahError> {
+        static HARDEN: std::sync::Once = std::sync::Once::new();
+        HARDEN.call_once(crate::harden::harden_process);
+        let wait = (req.timeout_ms > 0).then(|| Duration::from_millis(req.timeout_ms));
+        on_nah_thread(req, wait)
+    }
+}
+
+/// Runs nah on its own big-stack thread and waits for it, at most `wait`.
+fn on_nah_thread(req: &NahRequest, wait: Option<Duration>) -> Result<NahResult, NahError> {
+    let req = req.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("nah".into())
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let _ = tx.send(decide_here(&req));
+        })
+        .map_err(|e| NahError::Failed(format!("cannot start the nah thread: {e}")))?;
+    let crashed = || NahError::Crashed("nah panicked".into());
+    match wait {
+        None => rx.recv().map_err(|_| crashed())?,
+        Some(d) => rx.recv_timeout(d).map_err(|e| match e {
+            RecvTimeoutError::Timeout => NahError::Timeout(d.as_millis() as u64),
+            RecvTimeoutError::Disconnected => crashed(),
+        })?,
     }
 }
 

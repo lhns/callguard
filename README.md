@@ -36,6 +36,8 @@ The first build compiles nah and takes a long time: tens of minutes on a small m
 
 Set `"mode": "shadow"` in the policy to run every layer and only log. A shadowed verdict has `enforced: false`, and the harness behaves as without callguard, while the [decision log](#decision-log) records what callguard would have done. Without `mode`, rules and nah are enforced and only the judge starts in shadow.
 
+To enforce only the rules you trust while everything else stays in shadow, list their ids in the system policy's `enforce`: `"enforce": ["git-force-push", "rm-root", "nah:git-history"]` (builtin ids, default and policy rule ids, permission rules as written, `nah:<guard>`). A listed rule's verdict has `enforced: true` under `"mode": "shadow"` (or `nah.mode: "shadow"`); every other verdict stays shadowed. User and project layers cannot set it, and an id that names no rule is a warning. The hook must be synchronous with `onFailure: "block"` for an enforced verdict to take effect ([ADR 0011](docs/adr/0011-per-rule-enforcement-and-hook-answers.md)).
+
 ```json
 {
   "policy_version": 1,
@@ -171,6 +173,8 @@ nah is part of the binary and always on (`nah.enabled: false` is for debugging).
 
 `nah.guards` switches nah's guards on or off (system layer; other layers can only switch them on). nah's own config files are not read.
 
+**`nah.engine`** (system layer) is `"child"` (default) or `"inprocess"`. In process, nah runs on a thread of the hook itself, which saves the second process start (about 0.1 s per call); the deadline still holds, and a timeout means no parse. What changes: a stack overflow or a runaway allocation in nah now ends the hook, and the memory cap does not apply. Claude Code blocks the call when a hook with `onFailure: "block"` crashes or times out, so a fault in nah still fails closed there; without `onFailure: "block"` the call would run. Keep `child` for hosts that have no such setting ([ADR 0011](docs/adr/0011-per-rule-enforcement-and-hook-answers.md)).
+
 ### Default rules
 
 Regex rules with ids, on the command, URL, path or a field, running after nah. `"defaults": false` removes them. The ones that allow:
@@ -238,7 +242,7 @@ When nobody can answer a prompt (`--unattended`, or Claude's `dontAsk` mode), `a
 
 ### Decision log
 
-JSONL, default `<user state dir>/callguard/decisions.jsonl`. It stores an input hash, not arguments, transcript text or judge reasons, unless `log.include_input` is true.
+JSONL, default `<user state dir>/callguard/decisions.jsonl`. It stores an input hash, not arguments, transcript text or judge reasons, unless `log.include_input` is true; then secrets in the input and the reason are masked (`[REDACTED]`, best effort, as in the replay sheet). The log is rotated when it passes `log.max_bytes` (default 64 MiB): `decisions.jsonl` becomes `decisions.1.jsonl`, older files shift up, and `log.keep` (default 4) of them stay. The deny streak reads only the current file.
 
 ## Fail-safe
 
@@ -251,9 +255,10 @@ Never `allow` on error. Bad input, a policy load error, a backend failure, a tim
 - **A pty can satisfy the terminal check of `callguard trust`.** An agent that can allocate a pseudo-terminal and type "yes" could trust its own project rules. The guard keeps the agent from writing the trust file and from running the verb directly (self-protection), but this is not a hard boundary. `callguard trust` cannot run under mintty on Windows.
 - **Deep nesting**: nah follows `bash -c` three layers deep and gives up with partial coverage at four, and reads input nested past a limit not at all. The raw-text fallback still applies to deny and ask rules, an allow never matches, and unreadable input gets the fail-safe verdict.
 - **Windows under heavy load** (a median call about 50 times slower) lost two `fs-project-root` blocks (PowerShell rows) in the load test. A walk of `C:\` or `/` can take up to 9 s idle and longer under load; the 10 s kill then gives the fail-safe verdict.
+- **In-process nah has no memory cap and shares the hook's fate** (see `nah.engine`).
 - **macOS caps memory by a watchdog**: `setrlimit` refuses it, so a thread in the nah child aborts it once it is past 512 MiB resident. The cap does not cover the processes the child starts, such as git.
 - **Facts about git status need git 2.26 or newer** (`git config --show-scope`). With an older git the judge gets no `gitStatus`.
-- **Policy regexes have a compile-size limit**, the default of the `regex` crate, so a huge counted repeat such as `\pL{1000}` is refused (a policy cannot make callguard spend time compiling).
+- **Policy regexes have a compile-size limit**, the default of the `regex` crate, so a huge counted repeat such as `\pL{1000}` is refused (a policy cannot make callguard spend time compiling). Patterns are compiled on first use; `callguard policy check` compiles all of them, so run it after editing a policy.
 - **Permission paths cover tool calls**, not what a shell command reads or writes. [docs/claude-parity.md](docs/claude-parity.md) has the details.
 
 ## Build and test

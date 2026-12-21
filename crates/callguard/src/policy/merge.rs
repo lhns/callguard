@@ -18,6 +18,11 @@ pub(crate) fn merge_system(base: &Policy, sys: &Policy) -> Policy {
     if !sys.mode.is_empty() {
         out.mode = sys.mode.clone();
     }
+    for id in &sys.enforce {
+        if !out.enforce.contains(id) {
+            out.enforce.push(id.clone());
+        }
+    }
     if let Some(d) = sys.defaults {
         out.defaults = Some(d);
         if !d {
@@ -53,6 +58,9 @@ pub(crate) fn merge_system(base: &Policy, sys: &Policy) -> Policy {
         }
         if !sn.mode.is_empty() {
             n.mode = sn.mode.clone();
+        }
+        if !sn.engine.is_empty() {
+            n.engine = sn.engine.clone();
         }
         out.nah = Some(n);
     }
@@ -154,6 +162,9 @@ pub(crate) fn merge_tighten(base: &Policy, layer: &Policy, src: &str) -> (Policy
     if !layer.disable_builtin.is_empty() {
         dropped("disable_builtin", ONLY);
     }
+    if !layer.enforce.is_empty() {
+        dropped("enforce", ONLY);
+    }
     if !layer.unattended_ask.is_empty() {
         dropped("unattended_ask", ONLY);
     }
@@ -182,6 +193,9 @@ pub(crate) fn merge_tighten(base: &Policy, layer: &Policy, src: &str) -> (Policy
         }
         if !n.mode.is_empty() {
             dropped("nah.mode", ONLY);
+        }
+        if !n.engine.is_empty() {
+            dropped("nah.engine", ONLY);
         }
     }
     if !layer.backends.is_empty() {

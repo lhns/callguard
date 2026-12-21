@@ -363,17 +363,18 @@ impl Env {
     /// crosses segments, `**/` also matches nothing and a trailing `/**` also
     /// matches the directory itself. A leading `~/` is expanded. The result
     /// matches normalized (slash, absolute) paths.
-    pub(crate) fn compile_glob(&self, glob: &str) -> Result<Regex, RulesError> {
+    pub(crate) fn compile_glob(&self, glob: &str) -> Result<LazyRegex, RulesError> {
+        self.compile_glob_in(glob, true)
+    }
+
+    /// [`Env::compile_glob`]; `check` false skips the regex syntax check of a
+    /// glob that is known to be valid.
+    pub(crate) fn compile_glob_in(&self, glob: &str, check: bool) -> Result<LazyRegex, RulesError> {
         let mut g = self.slash(glob);
         if !self.home.is_empty() && g.starts_with("~/") {
             g = format!("{}{}", self.slash(&self.home), &g[1..]);
         }
-        crate::glob::compile(
-            &g,
-            crate::glob::Dialect::Policy {
-                caseless: self.caseless(),
-            },
-        )
-        .map_err(|e| RulesError(format!("glob {}: {e}", crate::policy::quote_string(glob))))
+        crate::glob::policy_lazy(&g, self.caseless(), check)
+            .map_err(|e| RulesError(format!("glob {}: {e}", crate::policy::quote_string(glob))))
     }
 }

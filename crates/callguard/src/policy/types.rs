@@ -42,6 +42,11 @@ pub struct Policy {
         deserialize_with = "nullable"
     )]
     pub mode: String,
+    /// Rule ids that stay enforced when `mode` is shadow: builtin ids, default
+    /// and policy rule ids, permission rules as written and `nah:<guard>`.
+    /// System layer only (ADR 0011).
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "nullable")]
+    pub enforce: Vec<String>,
     /// Include built-in default rules (default true).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defaults: Option<bool>,
@@ -197,8 +202,8 @@ impl Match {
 }
 
 /// Configures the nah layer. nah is linked into callguard and on by default.
-/// `path`, `require` and `engine` belong to an earlier design: they still parse so
-/// that [`validate`] can refuse them by name.
+/// `path` and `require` belong to an earlier design: they still parse so that
+/// [`validate`] can refuse them by name.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Nah {
@@ -214,7 +219,9 @@ pub struct Nah {
     /// Refused.
     #[serde(skip_serializing_if = "is_false", deserialize_with = "nullable")]
     pub require: bool,
-    /// Refused.
+    /// Where nah runs: `child` (default, a supervised child process) or
+    /// `inprocess` (in the hook process; faster, and a fault in nah is then a
+    /// fault of the hook). System layer only (ADR 0011).
     #[serde(
         skip_serializing_if = "String::is_empty",
         deserialize_with = "nullable"
@@ -245,7 +252,15 @@ pub struct Nah {
     pub guards: BTreeMap<String, bool>,
 }
 
+pub(crate) const NAH_ENGINE_CHILD: &str = "child";
+pub(crate) const NAH_ENGINE_INPROCESS: &str = "inprocess";
+
 impl Nah {
+    /// Whether nah runs in the hook process.
+    pub fn in_process(&self) -> bool {
+        self.engine == NAH_ENGINE_INPROCESS
+    }
+
     /// Whether the layer runs (default true).
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
@@ -417,6 +432,12 @@ pub struct Log {
     pub include_input: bool,
     #[serde(skip_serializing_if = "is_false", deserialize_with = "nullable")]
     pub disabled: bool,
+    /// The log is rotated when it grows past this many bytes. Default 64 MiB.
+    #[serde(skip_serializing_if = "is_zero", deserialize_with = "nullable")]
+    pub max_bytes: i64,
+    /// Rotated files kept (`decisions.1.jsonl` ...). Default 4.
+    #[serde(skip_serializing_if = "is_zero", deserialize_with = "nullable")]
+    pub keep: i64,
 }
 
 impl Policy {

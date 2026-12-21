@@ -82,6 +82,8 @@ pub fn options(log_path: &str, test_engine: &str) -> Options {
             "-" => LogTarget::Off,
             file => LogTarget::File(file.to_owned()),
         },
+        // Used when the policy says `nah.engine: "inprocess"`.
+        nah_inprocess: Some(std::sync::Arc::new(callguard_nah::InProcessEngine)),
         ..Default::default()
     };
     #[cfg(feature = "test-engines")]

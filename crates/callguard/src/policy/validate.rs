@@ -25,6 +25,28 @@ pub(crate) fn quote_string(s: &str) -> String {
     out
 }
 
+/// Warnings for `enforce` entries that name no rule of `p`: a typo would
+/// otherwise leave a rule in shadow without a word. `nah:<guard>` is taken as
+/// written, nah's guard names are not known here.
+pub(crate) fn unknown_enforce_ids(p: &Policy) -> Vec<String> {
+    let perms = [
+        &p.permissions.deny,
+        &p.permissions.ask,
+        &p.permissions.allow,
+    ];
+    p.enforce
+        .iter()
+        .filter(|id| {
+            !(id.strip_prefix("nah:").is_some_and(|g| !g.is_empty())
+                || BUILTIN_IDS.contains(&id.as_str())
+                || id.as_str() == "self-protect-read"
+                || p.rules.iter().any(|r| &r.id == *id)
+                || perms.iter().any(|l| l.contains(id)))
+        })
+        .map(|id| format!("enforce: unknown rule {} ignored", quote_string(id)))
+        .collect()
+}
+
 /// Structural problems of `p`. Regexes and globs are checked by
 /// `rules::Set::compile`. With `merged`, cross-references (llm.backend) are
 /// checked too.
@@ -99,11 +121,13 @@ pub fn validate(p: &Policy, merged: bool) -> Vec<String> {
                 n.budget_ms, n.timeout_ms
             ));
         }
-        for (field, set) in [
-            ("path", !n.path.is_empty()),
-            ("require", n.require),
-            ("engine", !n.engine.is_empty()),
-        ] {
+        if !one_of(&n.engine, &[NAH_ENGINE_CHILD, NAH_ENGINE_INPROCESS]) {
+            out.push(format!(
+                "nah.engine {} must be child or inprocess",
+                quote_string(&n.engine)
+            ));
+        }
+        for (field, set) in [("path", !n.path.is_empty()), ("require", n.require)] {
             if set {
                 out.push(format!(
                     "nah.{field} is no longer supported: nah is built into callguard; remove it"
@@ -160,6 +184,11 @@ pub fn validate(p: &Policy, merged: bool) -> Vec<String> {
                 quote_string(&b.model)
             ));
         }
+    }
+    if let Some(l) = &p.log
+        && (l.max_bytes < 0 || l.keep < 0)
+    {
+        out.push("log.max_bytes and log.keep must not be negative".into());
     }
     if let Some(d) = &p.deny_streak
         && (d.consecutive < 0 || d.total < 0)

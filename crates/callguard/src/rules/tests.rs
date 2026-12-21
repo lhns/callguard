@@ -3871,3 +3871,40 @@ fn allow_rules_and_self_protection_read_the_whole_text() {
     assert_eq!(call.exec_command, "cat > f <<EOF\n");
     assert!(st.match_call(&call).is_none());
 }
+
+/// Patterns are checked at load and compiled on first use; the shipped
+/// defaults skip the check, so they must all compile.
+#[test]
+fn lazy_patterns_are_checked_early_and_defaults_compile() {
+    let env = unix();
+    let rule = |id: &str, m: policy::Match| policy::Rule {
+        id: id.into(),
+        decision: "ask".into(),
+        r#match: m,
+        ..Default::default()
+    };
+    let bad = rule(
+        "bad",
+        policy::Match {
+            command: "(".into(),
+            ..Default::default()
+        },
+    );
+    assert!(Set::compile(&[bad], &env).is_err(), "syntax error at load");
+    let big = rule(
+        "big",
+        policy::Match {
+            command: r"\pL{1000}".into(),
+            ..Default::default()
+        },
+    );
+    let st = Set::compile(&[big], &env).expect("the syntax is fine");
+    assert!(
+        st.force().is_err(),
+        "too big for the compiler, found by force"
+    );
+    Set::compile(&policy::default_rules(), &env)
+        .unwrap()
+        .force()
+        .expect("every default rule compiles");
+}

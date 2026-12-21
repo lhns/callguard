@@ -103,7 +103,7 @@ fn check_policy(lo: &LoadOptions) -> PolicyReport {
     }
     let env = Env::host();
     for r in &l.policy.rules {
-        if let Err(e) = Set::compile(std::slice::from_ref(r), &env) {
+        if let Err(e) = Set::compile(std::slice::from_ref(r), &env).and_then(|s| s.force()) {
             rep.errors.push(e.to_string());
         }
     }

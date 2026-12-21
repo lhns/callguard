@@ -397,9 +397,9 @@ pub(crate) struct Builtin {
     env: Env,
     disabled: Vec<String>,
     /// Write targets.
-    protected: Vec<Regex>,
+    protected: Vec<LazyRegex>,
     /// Read targets that ask.
-    secret: Vec<Regex>,
+    secret: Vec<LazyRegex>,
     /// Extra files as they may appear in a command, folded.
     extra: Vec<String>,
 }
@@ -431,7 +431,7 @@ impl Builtin {
             if env.caseless() {
                 pat.insert_str(0, "(?i)");
             }
-            protected.push(compile_regex(&pat)?);
+            protected.push(LazyRegex::new(&pat)?);
             folded_extra.push(env.fold(&p));
             let slashed_home = env.slash(&env.home);
             let home = slashed_home.strip_suffix('/').unwrap_or(&slashed_home);

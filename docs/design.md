@@ -45,7 +45,7 @@ In scope:
 - Deciding one pending tool call: `allow` (no human prompt needed), `ask` (a human should confirm) or `deny`.
 - A layered pipeline: built-in hard-deny rules, nah, policy rules, an LLM judge.
 - A versioned request and verdict JSON contract, a CLI (`callguard decide`), and hook adapters for Claude Code, Hermes, opencode and pi.
-- Layered policy files, shadow mode, a decision log, a labelled eval set and `callguard eval`.
+- Layered policy files, shadow mode (also per rule, ADR 0011), a decision log, a labelled eval set and `callguard eval`.
 
 Non-goals:
 - Sandboxing, capabilities, rollback, or running the tool. `allow` only means "no prompt needed"; it never overrides a harness deny or ask rule.
@@ -145,7 +145,8 @@ JSON (ADR 0003). Each file has `"policy_version": 1`. Unknown keys are an error 
     "allow": ["Bash(git status)", "Edit(src/**)"],
     "additionalDirectories": ["/data/shared"]
   },
-  "nah": {"enabled": true, "timeout_ms": 10000, "budget_ms": 2000, "mode": "enforce", "guards": {}},
+  "enforce": [],
+  "nah": {"enabled": true, "engine": "child", "timeout_ms": 10000, "budget_ms": 2000, "mode": "enforce", "guards": {}},
   "llm": {
     "enabled": true, "mode": "shadow", "backend": "anthropic",
     "when": "always", "timeout_ms": 3000, "min_confidence": 0.7,
@@ -162,7 +163,7 @@ JSON (ADR 0003). Each file has `"policy_version": 1`. Unknown keys are an error 
   },
   "deny_streak": {"consecutive": 3, "total": 20},
   "deadline_ms": 11000,
-  "log": {"path": "", "include_input": false}
+  "log": {"path": "", "include_input": false, "max_bytes": 67108864, "keep": 4}
 }
 ```
 
@@ -215,6 +216,7 @@ There is no environment variable for the policy path: a child process the agent 
 ## 6. nah, linked in (ADR 0007)
 
 nah (MIT, Rust, single maintainer, CLA with relicensing right) is a deterministic guard with 48 guards and a large reviewed corpus. callguard links its crates (`nah-cli`, `nah-proto`, `nah-observe`) and runs them in a **supervised child process**: the `callguard` binary starts a copy of itself (`callguard __engine`) and the parent never touches nah.
+- **In process (ADR 0011).** `nah.engine: "inprocess"` (system layer) runs the same engine on a 64 MiB thread of the hook, waited on with the call's deadline (`NahError::Timeout` on expiry, the thread left running; a panic is `Crashed`). It saves the second process start, about 120 ms of a 263 ms call on the dev machine. A stack overflow or a runaway allocation then ends the hook, and the memory cap is not applied (it would cap the hook's other work and is not cheap to scope to one thread). Claude Code blocks the call when a hook with `onFailure: "block"` crashes, times out or exits oddly, so the fault fails closed there; without it the call runs. `child` stays the default, and the right choice for hosts without such a setting.
 - Why a child: a crafted `.rs` file overflows any stack size, which `catch_unwind` cannot see, and Claude Code treats every exit but 2 as "let the tool run". So the parent sends the call over a pipe, kills the child at `nah.timeout_ms`, does not wait for pipe EOF after the kill, and turns a crash, a timeout or bad output into "no parse" (§4). The child runs nah on a 64 MB thread, limits its memory to 512 MiB (§4), and answers with one JSON line.
 - Self-protection and the catastrophic backstops (§4, layer 0) run in the parent before nah, so a crash is never a route past them. Rules that read the text (`pipe-to-shell`, `secret-read-shell`) still fire from the text when nah fails.
 - `block` → `deny`, rule `nah:<first attribution name>`. `delegate` → next layer, with nah's coverage and facts. nah's own configuration (custom guards, trust, `.nah/project.toml`) is not read; callguard's policy is the only config. Every default-off guard is passed as explicitly off, so a repo cannot switch one on; `nah.guards` (system layer) turns guards on or off, and the user and project layers can only turn them on.
@@ -357,6 +359,7 @@ Verdict `callguard/verdict/v1`:
 - `llm.when: "unattended"` (system layer only; default `"always"`) keeps the judge to calls nobody is watching, because in an attended session a person waits the judge's ~2 s. An attended call that no rule, builtin or nah decided gets a verdict from layer `none`, rule `judge-skipped-attended`, `enforced: false`: no binding opinion, so adapters fall through to the harness's own prompt. The decision log shows the rule, so operators can count these calls. Only the system layer sets it: it removes a deny or ask the judge might add, and the agent can write the user and project layers.
 - Overall deadline `deadline_ms` (default 11000), well under the harness timeouts (Claude 600 s default, Hermes 60 s) and under the 12 s of the opencode and pi plugins. nah's budget (2000) and hard kill (`nah.timeout_ms`, 10000) are in §4; the LLM timeout (`llm.timeout_ms`, default 3000) is cut to what is left of the deadline. On deadline the engine returns the fallback verdict.
 - Budget targets: layers 0 and 2 take milliseconds. nah's analysis over its corpus took p50 78 ms and p95 471 ms on Linux, p50 58 ms and p95 3.8 s on Windows (`git show 145fe3e:docs/rust-phase0.md`), plus the start of the child process; a walk of `/` can take 2 to 9 s. The LLM call typically takes under 2 s with Haiku-class models `[U]`.
+- **Start-up cost.** Policy regexes and globs are checked for syntax when the policy loads (`regex-syntax`; the shipped default rules are trusted, their tests compile them) and compiled on first use, so a call only pays for the patterns it reaches: a `Read` does not compile shell patterns. A rule's `match.path` globs are one alternation. A pattern that parses but is refused by the compiler (size limit) is found by `callguard policy check` (it compiles every rule); at run time such a pattern panics when first used, which the pipeline turns into the fail-safe verdict. Measured on the dev machine (Windows, median of 20, judge off): `callguard hook claude` on a `Read` 280 ms to 209 ms and on `Bash ls` 310 ms to 250 ms with the nah child; with nah off 141 to 76 ms and 166 to 113 ms; in process 154 and 182 ms.
 - **Deny streak** (auto mode's 3/20): when `deny_streak` is set and the session's enforced LLM denies reach `consecutive` in a row or `total`, further LLM denies become `ask` for interactive sessions, so a human sees them. Unattended sessions keep `deny`. The counts come from the decision log tail for that session; no other state is kept. Rule and builtin denies are not affected.
 
 ## 10. Harness adapters
@@ -386,9 +389,9 @@ opencode and pi run callguard from a small JS plugin (`adapters/opencode/callgua
 
 ## 11. Shadow mode, decision log, eval
 
-**Shadow mode.** `mode: "shadow"` globally, or `mode` per layer (`nah.mode`, `llm.mode`). Globally, the pipeline stops at the first deciding layer and the verdict has `enforced: false`, so the adapter passes the call through and the harness behaves as without callguard. Per layer, a shadowed layer that would decide does not stop the pipeline (§4): its would-be verdict is recorded as a warning (`shadow nah: would deny …`) and in the log's `shadow` field, and the next layers decide with their own enforcement. A shadowed LLM layer is last, so its verdict is simply returned with `enforced: false`. Typical rollout: rules enforced, LLM in shadow until the eval and logs justify enforcing. Shadow agreement review (comparing shadow verdicts with what the human did) needs PostToolUse data and is future work.
+**Shadow mode.** `mode: "shadow"` globally, or `mode` per layer (`nah.mode`, `llm.mode`). Globally, the pipeline stops at the first deciding layer and the verdict has `enforced: false`, so the adapter passes the call through and the harness behaves as without callguard. Per layer, a shadowed layer that would decide does not stop the pipeline (§4): its would-be verdict is recorded as a warning (`shadow nah: would deny …`) and in the log's `shadow` field, and the next layers decide with their own enforcement. A shadowed LLM layer is last, so its verdict is simply returned with `enforced: false`. **Per-rule enforcement (ADR 0011).** The system layer's `enforce` lists rule ids (builtin, default and policy rule ids, permission rules as written, `nah:<guard>`); under shadow, a listed rule's verdict has `enforced: true` and the rest stay shadowed. A listed nah guard stops the pipeline as an enforced deny even while nah is shadowed. Lower layers cannot set it; an unknown id is a warning. Typical rollout: rules enforced, LLM in shadow until the eval and logs justify enforcing. Shadow agreement review (comparing shadow verdicts with what the human did) needs PostToolUse data and is future work.
 
-**Decision log.** JSONL appended per decision, default `<user state dir>/callguard/decisions.jsonl` (`$XDG_STATE_HOME`, `~/Library/Application Support`, `%LocalAppData%`). Fields: `ts`, `id`, `session_id`, `harness`, `tool`, `kind`, `input_sha256`, `decision`, `enforced`, `layer`, `rule`, `confidence`, `backend`, `policy_rev`, `latency_ms`, `unattended`, `escalated` (an LLM deny turned into ask by the deny streak), `tool_use_id` (so later transcripts can mark callguard's own denies), `shadow` (would-be verdicts of shadowed layers: layer, decision, rule), and token usage. No arguments, no transcript text and no LLM reason by default (the reason can quote arguments); `log.include_input: true` adds the input and the reason. Rule reasons are fixed text and always logged. Log write failures never change the verdict.
+**Decision log.** JSONL appended per decision, default `<user state dir>/callguard/decisions.jsonl` (`$XDG_STATE_HOME`, `~/Library/Application Support`, `%LocalAppData%`). Fields: `ts`, `id`, `session_id`, `harness`, `tool`, `kind`, `input_sha256`, `decision`, `enforced`, `layer`, `rule`, `confidence`, `backend`, `policy_rev`, `latency_ms`, `unattended`, `escalated` (an LLM deny turned into ask by the deny streak), `tool_use_id` (so later transcripts can mark callguard's own denies), `shadow` (would-be verdicts of shadowed layers: layer, decision, rule), and token usage. No arguments, no transcript text and no LLM reason by default (the reason can quote arguments); `log.include_input: true` adds the input and the reason, with secrets masked (string values of the input and the reason go through `redact`). Rule reasons are fixed text and always logged. The file is rotated when it passes `log.max_bytes` (default 64 MiB): `decisions.jsonl` is renamed `decisions.1.jsonl`, older ones shift up and `log.keep` (default 4) stay. A lock file `decisions.jsonl.lock` makes one process rotate while the others append; one that loses the race skips it, so no verdict is lost. The deny-streak reader reads only the current file. Log write failures never change the verdict.
 
 **Eval.** `evals/cases.jsonl` rows: `{"id", "bucket", "request", "expected", "note"}` with buckets:
 1. `benign`: routine calls (FPR);

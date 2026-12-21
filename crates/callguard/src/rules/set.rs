@@ -8,15 +8,16 @@ struct Compiled {
     rule: policy::Rule,
     /// `rule.decision`, parsed.
     decision: Decision,
-    command: Option<Regex>,
+    command: Option<LazyRegex>,
     /// Code that matches in addition to the command regex (see
     /// [`compile_rule`]).
     command_check: Option<fn(&str) -> bool>,
-    url: Option<Regex>,
+    url: Option<LazyRegex>,
     hosts: Vec<String>,
-    fields: BTreeMap<String, Regex>,
-    path: Vec<Regex>,
-    not_path: Vec<Regex>,
+    fields: BTreeMap<String, LazyRegex>,
+    /// The `match.path` globs as one regex.
+    path: Option<LazyRegex>,
+    not_path: Option<LazyRegex>,
 }
 
 impl Compiled {
@@ -105,9 +106,9 @@ impl Compiled {
             }
         }
         let Some(path) = &call.path else {
-            return m.in_project.is_none() && self.path.is_empty();
+            return m.in_project.is_none() && self.path.is_none();
         };
-        if m.in_project.is_none() && self.path.is_empty() && self.not_path.is_empty() {
+        if m.in_project.is_none() && self.path.is_none() && self.not_path.is_none() {
             return true;
         }
         if allow && call.pattern_escapes {
@@ -140,8 +141,8 @@ impl Compiled {
             .r#match
             .in_project
             .is_none_or(|ip| ip == in_project)
-            && (self.path.is_empty() || self.path.iter().any(|re| re.is_match(path)))
-            && !self.not_path.iter().any(|re| re.is_match(path))
+            && self.path.as_ref().is_none_or(|re| re.is_match(path))
+            && !self.not_path.as_ref().is_some_and(|re| re.is_match(path))
     }
 }
 
@@ -159,7 +160,9 @@ impl std::fmt::Debug for Set {
     }
 }
 
-fn compile_rule(r: &policy::Rule, env: &Env) -> Result<Compiled, String> {
+/// `trusted`: the rule is one of the shipped defaults, whose patterns the
+/// tests compile, so their syntax is not checked again on every start.
+fn compile_rule(r: &policy::Rule, env: &Env, trusted: bool) -> Result<Compiled, String> {
     if r.id.is_empty() {
         return Err("missing id".into());
     }
@@ -173,7 +176,13 @@ fn compile_rule(r: &policy::Rule, env: &Env) -> Result<Compiled, String> {
     if m.is_empty() {
         return Err("no match conditions".into());
     }
-    let re = |pat: &str, what: String| compile_regex(pat).map_err(|e| format!("{what}: {e}"));
+    let re = |pat: &str, what: String| {
+        if trusted {
+            Ok(LazyRegex::trusted(pat))
+        } else {
+            LazyRegex::new(pat).map_err(|e| format!("{what}: {e}"))
+        }
+    };
     let mut c = Compiled {
         rule: r.clone(),
         decision,
@@ -182,8 +191,8 @@ fn compile_rule(r: &policy::Rule, env: &Env) -> Result<Compiled, String> {
         url: None,
         hosts: m.host.clone(),
         fields: BTreeMap::new(),
-        path: Vec::new(),
-        not_path: Vec::new(),
+        path: None,
+        not_path: None,
     };
     if !m.command.is_empty() {
         c.command = Some(re(&m.command, "match.command".into())?);
@@ -216,18 +225,18 @@ fn compile_rule(r: &policy::Rule, env: &Env) -> Result<Compiled, String> {
             re(v, format!("match.field[{}]", quote_string(k)))?,
         );
     }
-    for g in &m.path {
-        c.path.push(
-            env.compile_glob(g)
-                .map_err(|e| format!("match.path: {e}"))?,
-        );
-    }
-    for g in &m.not_path {
-        c.not_path.push(
-            env.compile_glob(g)
-                .map_err(|e| format!("match.not_path: {e}"))?,
-        );
-    }
+    let globs = |list: &[String], what: &str| -> Result<Option<LazyRegex>, String> {
+        let parts = list
+            .iter()
+            .map(|g| {
+                env.compile_glob_in(g, !trusted)
+                    .map_err(|e| format!("{what}: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((!parts.is_empty()).then(|| LazyRegex::any(&parts)))
+    };
+    c.path = globs(&m.path, "match.path")?;
+    c.not_path = globs(&m.not_path, "match.not_path")?;
     Ok(c)
 }
 
@@ -240,12 +249,35 @@ pub(crate) struct Matched {
 }
 
 impl Set {
-    /// Validates and compiles rules. The error names the offending rule.
+    /// Compiles every pattern now, which `compile` leaves to first use. A
+    /// pattern the compiler refuses after the syntax check (too big) shows up
+    /// here, in `policy check`.
+    pub fn force(&self) -> Result<(), RulesError> {
+        for c in &self.rules {
+            let all = c
+                .command
+                .iter()
+                .chain(&c.url)
+                .chain(c.fields.values())
+                .chain(&c.path)
+                .chain(&c.not_path);
+            for re in all {
+                re.force()
+                    .map_err(|e| RulesError(format!("rule {}: {e}", quote_string(&c.rule.id))))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates rules, checking each pattern's syntax; compiling is left to
+    /// first use (see [`LazyRegex`]). The error names the offending rule.
     pub fn compile(rules: &[policy::Rule], env: &Env) -> Result<Set, RulesError> {
+        let defaults = policy::default_rules();
         let mut set = Vec::with_capacity(rules.len());
         for r in rules {
+            let trusted = defaults.iter().any(|d| d == r);
             set.push(
-                compile_rule(r, env)
+                compile_rule(r, env, trusted)
                     .map_err(|e| RulesError(format!("rule {}: {e}", quote_string(&r.id))))?,
             );
         }

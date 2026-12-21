@@ -156,3 +156,71 @@ pub(crate) fn compile_regex(pat: &str) -> Result<Regex, RulesError> {
 pub(crate) fn builtin_regex(pat: &str) -> Regex {
     compile_regex(pat).unwrap_or_else(|e| panic!("built-in regex {pat:?}: {e}"))
 }
+
+/// A regex that is checked for syntax when the policy loads and compiled on
+/// first use. Most of a hook call's rules never see a call they could match,
+/// and compiling them all cost more than the rest of the call. A pattern that
+/// passes the syntax check can still be refused by the compiler (too big):
+/// [`LazyRegex::force`] finds that out in `policy check`, and a use that
+/// fails anyway panics, which the pipeline turns into the fail-safe verdict.
+#[derive(Debug)]
+pub(crate) struct LazyRegex {
+    /// The RE2 pattern as written.
+    pattern: String,
+    re: std::sync::OnceLock<Result<Regex, String>>,
+}
+
+impl LazyRegex {
+    /// An RE2 pattern, its syntax checked now.
+    pub fn new(pat: &str) -> Result<LazyRegex, RulesError> {
+        ::regex_syntax::ParserBuilder::new()
+            .octal(true)
+            .build()
+            .parse(&translate_regex(pat))
+            .map_err(|e| RulesError(e.to_string()))?;
+        Ok(LazyRegex::trusted(pat))
+    }
+
+    /// A pattern known to be valid (the shipped default rules, whose tests
+    /// compile them): no syntax check, which costs about as much as the
+    /// parse of every default rule together.
+    pub fn trusted(pat: &str) -> LazyRegex {
+        LazyRegex {
+            pattern: pat.to_owned(),
+            re: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Matches when any of `parts` does: one automaton instead of one per
+    /// part. The parts have passed their syntax check.
+    pub fn any(parts: &[LazyRegex]) -> LazyRegex {
+        let alt: Vec<String> = parts.iter().map(|p| format!("(?:{})", p.pattern)).collect();
+        LazyRegex::trusted(&alt.join("|"))
+    }
+
+    fn get(&self) -> &Result<Regex, String> {
+        self.re
+            .get_or_init(|| compile_regex(&self.pattern).map_err(|e| e.0))
+    }
+
+    /// Compiles now, for the places that must report a bad pattern.
+    pub fn force(&self) -> Result<(), RulesError> {
+        self.get()
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| RulesError(e.clone()))
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        match self.get() {
+            Ok(re) => re.is_match(text),
+            Err(e) => panic!("regex {:?} does not compile: {e}", self.pattern),
+        }
+    }
+}
+
+impl std::fmt::Display for LazyRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.pattern)
+    }
+}

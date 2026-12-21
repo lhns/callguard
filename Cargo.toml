@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 # the judge prompt renders from such values, and its text is pinned by testdata/judge.
 serde_json = { version = "1", features = ["raw_value"] }
 regex = "1"
+regex-syntax = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "socks-proxy"] }

@@ -315,6 +315,7 @@ pub fn load(o: &LoadOptions) -> Result<Loaded, PolicyError> {
         apply(&mut out, &p, LAYER_PROJECT, false, o)?;
     }
     apply_backends(&mut out, o)?;
+    out.warnings.extend(unknown_enforce_ids(&out.policy));
     Ok(out)
 }
 
@@ -491,6 +492,7 @@ fn schema_fields(o: Obj) -> &'static [(&'static str, Ty)] {
             ("policy_version", Leaf),
             ("final", Leaf),
             ("mode", Leaf),
+            ("enforce", Leaf),
             ("defaults", Leaf),
             ("disable_builtin", Leaf),
             ("unattended_ask", Leaf),
@@ -567,7 +569,13 @@ fn schema_fields(o: Obj) -> &'static [(&'static str, Ty)] {
             ("fake_mode", Leaf),
         ],
         Obj::DenyStreak => &[("consecutive", Leaf), ("total", Leaf)],
-        Obj::Log => &[("path", Leaf), ("include_input", Leaf), ("disabled", Leaf)],
+        Obj::Log => &[
+            ("path", Leaf),
+            ("include_input", Leaf),
+            ("disabled", Leaf),
+            ("max_bytes", Leaf),
+            ("keep", Leaf),
+        ],
     }
 }
 

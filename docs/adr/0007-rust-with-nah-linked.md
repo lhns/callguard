@@ -7,6 +7,8 @@ callguard started as Go with nah as an optional subprocess (`nah decide`). That 
 
 Linking nah brings two new risks. nah recurses deeply, and a crafted `.rs` file overflows any stack; `catch_unwind` cannot catch that, and Claude Code runs the tool after any exit but 2. And nah's analysis budget is fixed at 100 ms of wall time, which under load turns blocks into delegates.
 
+Amended by [ADR 0011](0011-per-rule-enforcement-and-hook-answers.md): `nah.engine: "inprocess"` is an opt-in alternative to the child.
+
 ## Decision
 - Write callguard in Rust, one binary, with a small set of dependencies (ADR 0001's "standard library only" ends). The toolchain is pinned.
 - Link nah's crates (`nah-cli`, `nah-proto`, `nah-observe`) in `crates/callguard-nah`, the only crate that depends on them.

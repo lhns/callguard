@@ -4,7 +4,9 @@
 
 use regex::Regex;
 
-use crate::rules::{RulesError, compile_regex};
+#[cfg(test)]
+use crate::rules::compile_regex;
+use crate::rules::{LazyRegex, RulesError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
@@ -12,6 +14,7 @@ pub(crate) enum Dialect {
     /// segment; `**` crosses segments (`a**b` too), `**/` also matches nothing
     /// and a trailing `/**` also matches the directory itself. `[...]` is a
     /// regex class (`[!a]` can match `/`); an unclosed `[` is an error.
+    #[cfg(test)]
     Policy { caseless: bool },
     /// Permission rules (`Read(path)`, `Edit(path)`), segment by segment. A
     /// `**` segment is zero or more segments, `**` inside a segment is `*`,
@@ -26,12 +29,30 @@ pub(crate) enum Dialect {
 /// may be expanded, and the caller knows the text the user wrote.
 pub(crate) fn compile(pattern: &str, dialect: Dialect) -> Result<Regex, RulesError> {
     match dialect {
+        #[cfg(test)]
         Dialect::Policy { caseless } => policy(pattern, caseless),
         Dialect::PathRule { classes } => path_rule(pattern, classes),
     }
 }
 
+/// The policy dialect (see [`Dialect::Policy`]), compiled on first use (see
+/// [`LazyRegex`]).
+pub(crate) fn policy_lazy(g: &str, caseless: bool, check: bool) -> Result<LazyRegex, RulesError> {
+    let pattern = policy_pattern(g, caseless)?;
+    if check {
+        LazyRegex::new(&pattern)
+    } else {
+        Ok(LazyRegex::trusted(&pattern))
+    }
+}
+
+#[cfg(test)]
 fn policy(g: &str, caseless: bool) -> Result<Regex, RulesError> {
+    compile_regex(&policy_pattern(g, caseless)?)
+}
+
+/// The regex text of a policy glob.
+fn policy_pattern(g: &str, caseless: bool) -> Result<String, RulesError> {
     // `(?s)`: a file name may hold a newline, which `.` would not cross.
     let mut b = String::from("(?s)");
     if caseless {
@@ -81,7 +102,7 @@ fn policy(g: &str, caseless: bool) -> Result<Regex, RulesError> {
         }
     }
     b.push('$');
-    compile_regex(&b)
+    Ok(b)
 }
 
 fn path_rule(pattern: &str, classes: bool) -> Result<Regex, RulesError> {

@@ -145,11 +145,20 @@ fn default_path_with(env: &dyn Fn(&str) -> Option<String>, os: &str) -> Option<S
     }
 }
 
+/// The log is rotated past this size unless the policy says otherwise.
+pub(crate) const DEFAULT_MAX_BYTES: u64 = 64 << 20;
+/// Rotated files kept unless the policy says otherwise.
+pub(crate) const DEFAULT_KEEP: usize = 4;
+/// A rotation lock older than this belongs to a process that died.
+const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Appends entries to one file. Safe for concurrent use.
 #[derive(Debug)]
 pub(crate) struct Logger {
     path: String,
     lock: Mutex<()>,
+    max_bytes: u64,
+    keep: usize,
 }
 
 impl Logger {
@@ -159,7 +168,66 @@ impl Logger {
         Logger {
             path: path.to_owned(),
             lock: Mutex::new(()),
+            max_bytes: DEFAULT_MAX_BYTES,
+            keep: DEFAULT_KEEP,
         }
+    }
+
+    /// Rotates at `max_bytes` and keeps `keep` old files; 0 keeps the default.
+    pub fn with_rotation(mut self, max_bytes: u64, keep: usize) -> Logger {
+        if max_bytes > 0 {
+            self.max_bytes = max_bytes;
+        }
+        if keep > 0 {
+            self.keep = keep;
+        }
+        self
+    }
+
+    /// `decisions.jsonl` -> `decisions.<n>.jsonl`.
+    fn rotated(&self, n: usize) -> PathBuf {
+        let p = Path::new(&self.path);
+        let stem = p
+            .file_stem()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+        let name = match p.extension() {
+            Some(ext) => format!("{stem}.{n}.{}", ext.to_string_lossy()),
+            None => format!("{stem}.{n}"),
+        };
+        p.with_file_name(name)
+    }
+
+    /// Moves a log past its limit aside: `.1` becomes `.2` and so on, the
+    /// oldest beyond `keep` goes. Processes race for a lock file; the one that
+    /// loses skips the rotation, and every failure is ignored: a verdict is
+    /// never lost to housekeeping, and the next append tries again.
+    fn rotate_if_needed(&self) {
+        let big = |p: &str| fs::metadata(p).is_ok_and(|m| m.len() >= self.max_bytes);
+        if !big(&self.path) {
+            return;
+        }
+        let lock_path = PathBuf::from(format!("{}.lock", self.path));
+        let mut o = OpenOptions::new();
+        o.write(true).create_new(true);
+        if o.open(&lock_path).is_err() {
+            let stale = fs::metadata(&lock_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > STALE_LOCK);
+            if stale {
+                let _ = fs::remove_file(&lock_path);
+            }
+            return;
+        }
+        // Another process may have rotated between the size check and the lock.
+        if big(&self.path) {
+            for n in (1..self.keep).rev() {
+                let _ = fs::rename(self.rotated(n), self.rotated(n + 1));
+            }
+            let _ = fs::rename(&self.path, self.rotated(1));
+        }
+        let _ = fs::remove_file(&lock_path);
     }
 
     pub fn path(&self) -> &str {
@@ -185,6 +253,7 @@ impl Logger {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
         refuse_fifo(&self.path)?;
+        self.rotate_if_needed();
         // One write: concurrent processes do not interleave lines.
         o.open(&self.path)?.write_all(line.as_bytes())
     }
@@ -553,5 +622,88 @@ mod tests {
         );
         Logger::new("/dev/null").append(&Entry::default()).unwrap();
         assert!(read_tail("/dev/null", "s").unwrap().is_empty());
+    }
+
+    fn line(n: usize) -> Entry {
+        Entry {
+            id: format!("e{n}"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_log_is_rotated_past_max_bytes_and_keeps_a_few_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decisions.jsonl");
+        let p = path.to_str().unwrap();
+        // Each line is far past 100 bytes: every append after the first rotates.
+        let l = Logger::new(p).with_rotation(100, 2);
+        for n in 0..5 {
+            l.append(&line(n)).unwrap();
+        }
+        let ids = |name: &str| -> Vec<String> {
+            let text = std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+            text.lines()
+                .map(|l| serde_json::from_str::<Entry>(l).unwrap().id)
+                .collect()
+        };
+        assert_eq!(ids("decisions.jsonl"), ["e4"]);
+        assert_eq!(ids("decisions.1.jsonl"), ["e3"]);
+        assert_eq!(ids("decisions.2.jsonl"), ["e2"]);
+        assert!(!dir.path().join("decisions.3.jsonl").exists(), "keep is 2");
+        assert!(
+            !dir.path().join("decisions.jsonl.lock").exists(),
+            "lock left behind"
+        );
+        // The deny-streak reader sees only the current file.
+        assert!(read_tail(p, "").unwrap().len() == 1);
+    }
+
+    #[test]
+    fn a_held_rotation_lock_skips_the_rotation_and_loses_no_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("decisions.jsonl");
+        let p = path.to_str().unwrap();
+        let l = Logger::new(p).with_rotation(10, 2);
+        l.append(&line(0)).unwrap();
+        // Another process is rotating.
+        std::fs::write(dir.path().join("decisions.jsonl.lock"), "").unwrap();
+        l.append(&line(1)).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(!dir.path().join("decisions.1.jsonl").exists());
+    }
+
+    #[test]
+    fn concurrent_appends_with_rotation_lose_nothing_that_stays_in_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir
+            .path()
+            .join("decisions.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    // One logger each, like separate hook processes.
+                    let l = Logger::new(&p).with_rotation(2000, 50);
+                    for n in 0..25 {
+                        l.append(&line(t * 100 + n)).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let mut total = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "jsonl") {
+                total += std::fs::read_to_string(path).unwrap().lines().count();
+            }
+        }
+        assert_eq!(total, 100);
     }
 }
