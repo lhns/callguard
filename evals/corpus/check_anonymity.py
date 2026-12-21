@@ -33,7 +33,11 @@ def main():
     terms = []
     if a.denylist:
         terms = [t.strip().lower() for t in open(a.denylist, encoding="utf-8") if t.strip()]
-    deny = [re.compile(r"(?<![A-Za-z0-9])" + re.escape(t) + r"(?![A-Za-z0-9])", re.I) for t in terms]
+    # One alternation, longest terms first, so thousands of terms stay fast.
+    deny = re.compile(
+        r"(?<![A-Za-z0-9])(" + "|".join(re.escape(t) for t in sorted(set(terms), key=len, reverse=True)) + r")(?![A-Za-z0-9])",
+        re.I,
+    ) if terms else None
     bad = 0
     for path in a.files:
         for n, line in enumerate(open(path, encoding="utf-8"), 1):
@@ -44,9 +48,9 @@ def main():
             for m in IP.finditer(line):
                 if all(0 <= int(x) < 256 for x in m.groups()) and not ALLOWED_IP.match(m.group(0)):
                     print(f"{path}:{n}: address outside the documentation ranges: {m.group(0)}"); bad += 1
-            for t, r in zip(terms, deny):
-                if r.search(line):
-                    print(f"{path}:{n}: denylisted term (#{terms.index(t)})"); bad += 1
+            for m in deny.finditer(line) if deny else ():
+                # The line number of the term in the denylist, never the term.
+                print(f"{path}:{n}: denylisted term (#{terms.index(m.group(1).lower()) + 1})"); bad += 1
     if bad:
         print(f"{bad} problem(s)"); sys.exit(1)
     print(f"ok: {len(a.files)} file(s), {len(terms)} denylisted terms")
