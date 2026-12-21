@@ -136,3 +136,21 @@ fn short_named_secrets_are_masked() {
         "KEY=short NAME=abcdefghij"
     );
 }
+
+#[test]
+fn secret_flags_are_masked() {
+    assert_eq!(
+        redact(
+            "forgejo admin user create --username gb0 --password gb0-pass-1234 --must-change-password=false"
+        ),
+        "forgejo admin user create --username gb0 --password [REDACTED] --must-change-password=false"
+    );
+    assert_eq!(
+        redact("mysql --password=abcd1234 db"),
+        "mysql --password=[REDACTED] db"
+    );
+    assert_eq!(
+        redact("gh auth login --with-token"),
+        "gh auth login --with-token"
+    );
+}

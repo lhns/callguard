@@ -36,6 +36,8 @@ static PREFIXED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r#"(?i)((?:api[_-]?key|token|secret|password|passwd)['"]?\s*[:=]\s*['"]?)([^\s'"]{8,})"#,
         // URL userinfo: https://user:SECRET@host
         r#"(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@'"]+:)([^@\s/'"]+)(@)"#,
+        // A secret passed as a flag: `--password gb0-pass-1234`, `--token=x`.
+        r#"(?i)((?:^|\s)--?(?:password|passwd|pass|token|secret|api-?key)(?:=|\s+)['"]?)([^\s'"]{4,})()"#,
         // curl only: `socat -u UNIX-CONNECT:/x` is not a login.
         r#"(\bcurl\b[^\n|;&]*?\s(?:-u|--user)[\s=]+['"]?[^\s:'"]+:)([^\s'"]+)"#,
     ]
