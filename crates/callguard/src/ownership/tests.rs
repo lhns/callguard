@@ -462,7 +462,7 @@ fn scratch_directories_name_their_session() {
     assert_eq!(scratch_sessions("/tmp/Temp/claude/ab12/ID/x"), ["id"]);
     assert!(scratch_sessions("/tmp/claude/x/y").is_empty());
     assert!(names_foreign_scratch(p, "2222bbbb"));
-    assert!(!names_foreign_scratch(p, "28B06AD0-AAAA"));
+    assert!(!names_foreign_scratch(p, "1111AAAA-AAAA"));
     assert!(!names_foreign_scratch(p, ""));
 }
 
