@@ -3482,13 +3482,13 @@ fn a_run_time_target_is_critical_unless_the_command_made_it() {
 #[test]
 fn another_sessions_scratch_directory_asks() {
     let (e, _) = nah_engine(NahMode::Delegate, |_| {}, Options::default());
-    let d = r"C:\Users\u\AppData\Local\Temp\claude\c92d\28b06ad0-aaaa\scratchpad\s3e";
+    let d = r"C:\Users\u\AppData\Local\Temp\claude\c92d\1111aaaa-aaaa\scratchpad\s3e";
     let cmd = format!("$d = '{d}'; Remove-Item -Recurse -Force -LiteralPath $d");
     let mut r = call(
         "PowerShell",
         &serde_json::json!({ "command": cmd }).to_string(),
     );
-    r.session_id = "bdcd1cc3-bbbb".into();
+    r.session_id = "2222bbbb-bbbb".into();
     let got = e.decide(&r);
     assert!(
         got.layer == LAYER_BUILTIN
@@ -3496,7 +3496,7 @@ fn another_sessions_scratch_directory_asks() {
             && got.decision == Decision::Ask,
         "{got:?}"
     );
-    r.session_id = "28b06ad0-aaaa".into();
+    r.session_id = "1111aaaa-aaaa".into();
     assert_ne!(e.decide(&r).rule, "foreign-session-scratch");
     r.session_id = String::new();
     assert_ne!(e.decide(&r).rule, "foreign-session-scratch");
@@ -3506,7 +3506,7 @@ fn another_sessions_scratch_directory_asks() {
         "PowerShell",
         &serde_json::json!({ "command": ls }).to_string(),
     );
-    r.session_id = "bdcd1cc3-bbbb".into();
+    r.session_id = "2222bbbb-bbbb".into();
     assert_ne!(e.decide(&r).rule, "foreign-session-scratch");
 }
 

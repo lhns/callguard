@@ -2536,12 +2536,12 @@ fn builtin_ids_match_policy() {
         (
             "Bash",
             bash_input(
-                r"Remove-Item -Recurse C:\Users\u\AppData\Local\Temp\claude\c92d\28b06ad0\x",
+                r"Remove-Item -Recurse C:\Users\u\AppData\Local\Temp\claude\c92d\1111aaaa\x",
             ),
         ),
     ] {
         let mut c = Call::new(at(tool, inp, "", ""), &unix);
-        c.session_id = "bdcd1cc3".into();
+        c.session_id = "2222bbbb".into();
         let h = b.check(&c);
         let h = h.expect("a hit");
         assert!(

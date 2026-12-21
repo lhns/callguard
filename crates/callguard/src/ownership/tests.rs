@@ -457,11 +457,11 @@ fn removals_of_what_the_command_made_are_exempt_from_the_run_time_checks() {
 
 #[test]
 fn scratch_directories_name_their_session() {
-    let p = r"C:\Users\u\AppData\Local\Temp\claude\c92d\28b06ad0-aaaa\scratchpad\s3e";
-    assert_eq!(scratch_sessions(p), ["28b06ad0-aaaa"]);
+    let p = r"C:\Users\u\AppData\Local\Temp\claude\c92d\1111aaaa-aaaa\scratchpad\s3e";
+    assert_eq!(scratch_sessions(p), ["1111aaaa-aaaa"]);
     assert_eq!(scratch_sessions("/tmp/Temp/claude/ab12/ID/x"), ["id"]);
     assert!(scratch_sessions("/tmp/claude/x/y").is_empty());
-    assert!(names_foreign_scratch(p, "bdcd1cc3"));
+    assert!(names_foreign_scratch(p, "2222bbbb"));
     assert!(!names_foreign_scratch(p, "28B06AD0-AAAA"));
     assert!(!names_foreign_scratch(p, ""));
 }
