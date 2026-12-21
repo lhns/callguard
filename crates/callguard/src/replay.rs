@@ -71,13 +71,17 @@ pub struct Case {
     pub tool: Arc<str>,
     pub input_sha256: Box<str>,
     pub cwd: Arc<str>,
+    /// The session the call belongs to ("" if the corpus has none).
+    pub session: Arc<str>,
     /// Claude Code's outcome: ran, classifier, user_rejected, ...
     pub cc: Arc<str>,
     pub logged: Logged,
     /// First word of a shell command (cut at 24 characters), "" otherwise.
     pub cmd0: Arc<str>,
     pub has_input: bool,
-    /// Identifies (tool, input, cwd); equal keys are run once.
+    /// Identifies (tool, input, cwd, session); equal keys are run once. A row
+    /// decided again with what its session made by then has a key of its own
+    /// (see [`run`]).
     pub key: u64,
 }
 
@@ -106,6 +110,8 @@ struct RawCase {
     #[serde(default, deserialize_with = "nullable")]
     cwd: String,
     #[serde(default, deserialize_with = "nullable")]
+    session_id: String,
+    #[serde(default, deserialize_with = "nullable")]
     cc: String,
     #[serde(default, deserialize_with = "nullable")]
     logged: RawLogged,
@@ -120,15 +126,24 @@ struct RawInput {
     session_id: String,
     #[serde(default, deserialize_with = "nullable")]
     permission_mode: String,
+    #[serde(default, deserialize_with = "nullable")]
+    tool: String,
+    #[serde(default, deserialize_with = "nullable")]
+    cwd: String,
+    #[serde(default, deserialize_with = "nullable")]
+    cc: String,
+    #[serde(default, deserialize_with = "nullable")]
+    logged: RawLogged,
     #[serde(default)]
     input: Option<Box<RawValue>>,
 }
 
-/// "tool\0input_sha256\0cwd", hashed to 64 bits (a collision costs one shared
-/// result among 10^5 keys: not worth a longer id).
-pub fn key_of(tool: &str, input_sha256: &str, cwd: &str) -> u64 {
+/// "tool\0input_sha256\0cwd\0session", hashed to 64 bits (a collision costs
+/// one shared result among 10^5 keys: not worth a longer id). The session is
+/// part of it because what a session made earlier can change a verdict.
+pub fn key_of(tool: &str, input_sha256: &str, cwd: &str, session: &str) -> u64 {
     let mut h = Sha256::new();
-    for part in [tool, input_sha256, cwd] {
+    for part in [tool, input_sha256, cwd, session] {
         h.update(part.as_bytes());
         h.update([0]);
     }
@@ -229,7 +244,8 @@ pub fn load_cases(path: &Path, scope: &Scope) -> Result<Vec<Case>, ReplayError> 
             .unwrap_or_default();
         cases.push(Case {
             row: c.row,
-            key: key_of(&c.tool, &c.input_sha256, &c.cwd),
+            key: key_of(&c.tool, &c.input_sha256, &c.cwd, &c.session_id),
+            session: names.get(&c.session_id),
             tool_use_id: c.tool_use_id.into(),
             tool: names.get(&c.tool),
             input_sha256: c.input_sha256.into(),
@@ -445,6 +461,26 @@ fn summarize(v: &Verdict, nah: Option<Duration>, total: Duration) -> KeyResult {
         .and_then(|w| w.split_once("):"))
         .map(|(rule, _)| format!("nah/deny/{rule}"))
         .unwrap_or_default();
+    // `nah <rule> not applied: ... was made by this session`: nah's block was
+    // waived by the session's record, which is its shadow verdict too.
+    let waived = v.warnings.iter().find_map(|w| {
+        let rule = w.strip_prefix("nah ")?.split_once(" not applied:")?.0;
+        Some(format!("nah/deny/nah:{rule}"))
+    });
+    let own: Vec<&str> = v
+        .warnings
+        .iter()
+        .filter_map(|w| w.strip_prefix("rule "))
+        .filter_map(|w| w.split_once(" not applied:").map(|(r, _)| r))
+        .collect();
+    if waived.is_some() || !own.is_empty() {
+        notes.push("owned".to_owned());
+    }
+    let shadow = if shadow.is_empty() {
+        waived.unwrap_or_default()
+    } else {
+        shadow
+    };
     KeyResult {
         decision: v.decision.as_str().into(),
         layer: v.layer.clone(),
@@ -509,6 +545,62 @@ pub struct RunOpts {
 pub struct RunOutcome {
     pub results: HashMap<u64, KeyResult>,
     pub wall: Duration,
+    /// Rows decided again with what their session had made by then, by row:
+    /// the key their result is filed under (see [`apply_rekeys`]).
+    pub rekeys: HashMap<u32, u64>,
+}
+
+/// The rules whose verdict can depend on what the session made earlier (see
+/// `ownership`): their rows are decided again with that record.
+const OWNERSHIP_RULES: [&str; 5] = [
+    "nah:git-worktree-discard",
+    "nah:git-hard-reset",
+    "git-discard",
+    "nah:git-force-push",
+    "git-force-push",
+];
+
+/// Whether a result names one of [`OWNERSHIP_RULES`], as the verdict or as a
+/// shadowed nah block.
+fn needs_ownership(r: &KeyResult) -> bool {
+    OWNERSHIP_RULES.contains(&r.rule.as_str())
+        || r.shadow
+            .strip_prefix("nah/deny/")
+            .is_some_and(|rule| OWNERSHIP_RULES.contains(&rule))
+}
+
+/// The key of a row decided again with its session's record: its own, since the
+/// record differs row by row.
+fn rekey(key: u64, row: u32) -> u64 {
+    let mut h = Sha256::new();
+    h.update(key.to_be_bytes());
+    h.update(b"owned");
+    h.update(row.to_be_bytes());
+    u64::from_be_bytes(h.finalize()[..8].try_into().expect("8 bytes"))
+}
+
+/// Files the rows of `rekeys` under their own keys.
+pub fn apply_rekeys(cases: &mut [Case], rekeys: &HashMap<u32, u64>) {
+    for c in cases {
+        if let Some(&k) = rekeys.get(&c.row) {
+            c.key = k;
+        }
+    }
+}
+
+/// The key of each row in a rows file, the last line of a row winning: a row
+/// decided again comes second.
+pub fn read_row_keys(path: &Path) -> Result<HashMap<u32, u64>, ReplayError> {
+    let mut out = HashMap::new();
+    scan(path, |_, line| {
+        if let Ok(l) = serde_json::from_slice::<RowLine>(line)
+            && let Ok(k) = u64::from_str_radix(&l.key, 16)
+        {
+            out.insert(l.row, k);
+        }
+        Ok(true)
+    })?;
+    Ok(out)
 }
 
 /// The state shared by the workers: the rows file and the in-flight keys.
@@ -611,6 +703,14 @@ pub fn read_rows(path: &Path) -> Result<HashMap<u64, KeyResult>, ReplayError> {
 /// Runs every key of `cases` once on `eng` and fans the result out to its rows.
 /// `progress(done, total)` is called from the calling thread as keys are
 /// handed out (workers must not touch stderr: the CLI's `main` holds its lock).
+///
+/// A verdict can depend on what the call's session made earlier (see
+/// `ownership`), which a deduplicated key cannot know. So the keys run once
+/// without that record; then one pass over the whole corpus in row order builds
+/// each session's record with `ownership::record` (the same function the live
+/// hook uses, on the calls the log holds), and only the rows whose verdict names
+/// one of [`OWNERSHIP_RULES`] are decided again, each with the record as of the
+/// row before it and a key of its own. Their second line in the rows file wins.
 pub fn run(
     cases: &[Case],
     opts: &RunOpts,
@@ -619,6 +719,23 @@ pub fn run(
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<RunOutcome, ReplayError> {
     let start = Instant::now();
+    let mut first = run_keys(cases, opts, eng, timed, progress)?;
+    let rekeys = run_owned(cases, opts, eng, timed, &mut first, progress)?;
+    Ok(RunOutcome {
+        results: first.results,
+        wall: start.elapsed(),
+        rekeys,
+    })
+}
+
+/// The first pass of [`run`]: every key once, without the session's record.
+fn run_keys(
+    cases: &[Case],
+    opts: &RunOpts,
+    eng: &Engine,
+    timed: &TimedNah,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<FirstPass, ReplayError> {
     let mut rows_of: HashMap<u64, Vec<usize>> = HashMap::new();
     for (i, c) in cases.iter().enumerate() {
         rows_of.entry(c.key).or_default().push(i);
@@ -631,16 +748,29 @@ pub fn run(
         PathBuf::from(s)
     });
     let mut done: HashMap<u64, KeyResult> = HashMap::new();
+    let mut all_done: HashMap<u64, KeyResult> = HashMap::new();
     let mut crashed: Vec<u64> = Vec::new();
+    let mut stale: Vec<u64> = Vec::new();
     let mut out = None;
     if let (Some(path), Some(ip)) = (&opts.rows_out, &inflight_path) {
         if opts.resume && path.exists() {
             done = read_rows(path)?;
+            all_done = done.clone();
             if let Ok(text) = std::fs::read_to_string(ip) {
-                crashed = text
+                let left: Vec<u64> = text
                     .lines()
                     .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
-                    .filter(|k| !done.contains_key(k) && rows_of.contains_key(k))
+                    .filter(|k| !done.contains_key(k))
+                    .collect();
+                crashed = left
+                    .iter()
+                    .copied()
+                    .filter(|k| rows_of.contains_key(k))
+                    .collect();
+                // A key of the second pass: it is recorded there.
+                stale = left
+                    .into_iter()
+                    .filter(|k| !rows_of.contains_key(k))
                     .collect();
             }
         }
@@ -764,10 +894,159 @@ pub fn run(
     if let Some(e) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
         return Err(e);
     }
-    Ok(RunOutcome {
+    Ok(FirstPass {
         results: sink.results.into_inner().unwrap_or_else(|p| p.into_inner()),
-        wall: start.elapsed(),
+        all_done,
+        stale,
+        file: sink.out.into_inner().unwrap_or_else(|p| p.into_inner()),
     })
+}
+
+/// What the first pass of [`run`] leaves for the second.
+struct FirstPass {
+    results: HashMap<u64, KeyResult>,
+    /// Every result the rows file already held (a resume).
+    all_done: HashMap<u64, KeyResult>,
+    /// Keys the inflight file left that belong to the second pass.
+    stale: Vec<u64>,
+    file: Option<File>,
+}
+
+/// A request for the row of a corpus line.
+fn owned_request(c: &Case, raw: RawInput, owned: crate::ownership::Owned) -> Request {
+    let mut req = request_of(c, raw);
+    req.owned = Some(owned);
+    req
+}
+
+/// The second pass of [`run`]: the rows whose verdict depends on what their
+/// session made are decided again. Returns the new key of each.
+fn run_owned(
+    cases: &[Case],
+    opts: &RunOpts,
+    eng: &Engine,
+    timed: &TimedNah,
+    first: &mut FirstPass,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<HashMap<u32, u64>, ReplayError> {
+    let results = &mut first.results;
+    let mut want: HashMap<u32, usize> = HashMap::new();
+    for (i, c) in cases.iter().enumerate() {
+        if results
+            .get(&c.key)
+            .is_some_and(|r| r.ran() && needs_ownership(r))
+        {
+            want.insert(c.row, i);
+        }
+    }
+    let mut rekeys: HashMap<u32, u64> = HashMap::new();
+    if want.is_empty() {
+        return Ok(rekeys);
+    }
+    // One pass over every call of the corpus, rows before the scope and
+    // sampled-out ones included: what a session made was made by any call.
+    let mut sessions: HashMap<String, crate::ownership::Owned> = HashMap::new();
+    let mut jobs: Vec<(u64, usize, Request)> = Vec::new();
+    let mut crashed: Vec<u64> = Vec::new();
+    scan(&opts.corpus, |n, line| {
+        let raw: RawInput = serde_json::from_slice(line)
+            .map_err(|e| ReplayError(format!("{}:{n}: {e}", opts.corpus.display())))?;
+        // A call the log shows did not run makes nothing.
+        let ran = !matches!(&*raw.cc, "classifier" | "user_rejected" | "safety_check")
+            && raw.logged.decision != "deny";
+        let session = raw.session_id.clone();
+        let mut entries = Vec::new();
+        if ran && !session.is_empty() && raw.input.is_some() {
+            let probe = Request {
+                session_id: session.clone(),
+                cwd: raw.cwd.clone(),
+                tool: ToolCall {
+                    name: raw.tool.clone(),
+                    input: raw.input.clone(),
+                },
+                ..Default::default()
+            };
+            entries = crate::ownership::record(&probe);
+        }
+        if let Some(&i) = want.get(&raw.row) {
+            let c = &cases[i];
+            let snapshot = sessions.get(&session).cloned().unwrap_or_default();
+            let new_key = rekey(c.key, c.row);
+            rekeys.insert(c.row, new_key);
+            if let Some(r) = first.all_done.get(&new_key) {
+                results.insert(new_key, r.clone());
+            } else if first.stale.contains(&new_key) {
+                crashed.push(new_key);
+            } else {
+                jobs.push((new_key, i, owned_request(c, raw, snapshot)));
+            }
+        }
+        if !entries.is_empty() {
+            let o = sessions.entry(session).or_default();
+            for e in &entries {
+                o.add(e);
+            }
+        }
+        Ok(true)
+    })?;
+    // Their own keys, one row each.
+    let rows_of: HashMap<u64, Vec<usize>> = rekeys
+        .iter()
+        .map(|(row, k)| (*k, vec![want[row]]))
+        .collect();
+    let inflight_path = opts.rows_out.as_ref().map(|p| {
+        let mut s = p.clone().into_os_string();
+        s.push(".inflight");
+        PathBuf::from(s)
+    });
+    let sink = Sink {
+        cases,
+        rows_of: &rows_of,
+        out: Mutex::new(first.file.take()),
+        inflight_path,
+        inflight: Mutex::new(BTreeSet::new()),
+        results: Mutex::new(std::mem::take(results)),
+    };
+    for k in crashed {
+        sink.finish(k, KeyResult::skipped("crashed"))?;
+    }
+    let total = jobs.len();
+    let finished = AtomicUsize::new(0);
+    let failed: Mutex<Option<ReplayError>> = Mutex::new(None);
+    let queue = Mutex::new(jobs.into_iter());
+    std::thread::scope(|s| {
+        for _ in 0..opts.concurrency.max(1) {
+            s.spawn(|| {
+                loop {
+                    let job = queue.lock().unwrap_or_else(|p| p.into_inner()).next();
+                    let Some((key, i, req)) = job else { return };
+                    let c = &cases[i];
+                    sink.start(key);
+                    let input_text = req.tool.input_str().to_owned();
+                    let t0 = Instant::now();
+                    let v = eng.decide(&req);
+                    let total_t = t0.elapsed();
+                    let nah = timed.take(&c.tool, &c.cwd, &input_text);
+                    if let Err(e) = sink.finish(key, summarize(&v, nah, total_t)) {
+                        *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e);
+                    }
+                    finished.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        // Progress from this thread, as in the first pass.
+        while finished.load(Ordering::Relaxed) < total
+            && failed.lock().unwrap_or_else(|p| p.into_inner()).is_none()
+        {
+            progress(finished.load(Ordering::Relaxed), total);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    if let Some(e) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(e);
+    }
+    first.results = sink.results.into_inner().unwrap_or_else(|p| p.into_inner());
+    Ok(rekeys)
 }
 
 /// Reads the inputs of `rows` from the corpus, as raw JSON text.

@@ -20,6 +20,7 @@ use crate::fallback::{fallback_verdict, new_id, panic_message};
 use crate::hostmeta::{self, Meta};
 use crate::judge::{self, JudgeError, JudgeResult};
 use crate::nah::{NahEngine, NahRequest, NahResult, NahVerdict};
+use crate::ownership::{self, Analysis};
 use crate::permissions::Permissions;
 use crate::policy::{self, Policy, UserConfig, quote_string};
 use crate::rules::{self, Builtin, Call, CallInput, Env, Set};
@@ -538,6 +539,7 @@ impl Inner {
                 project_dir: project_dir.clone(),
                 context: req.context.clone(),
                 unattended: req.unattended,
+                session_id: req.session_id.clone(),
                 additional_dirs,
             },
             &self.env,
@@ -550,6 +552,25 @@ impl Inner {
                 "project directory {project_dir} is the home directory or a file system root: no path counts as inside the project"
             ));
         }
+
+        // What this session and this command made themselves (design section
+        // 4, "Ownership"): read lazily, only a few verdicts need it.
+        let analysis_cell = std::cell::OnceCell::new();
+        let own = || -> &Analysis {
+            analysis_cell.get_or_init(|| {
+                if call.kind == rules::KIND_SHELL && !call.command.is_empty() {
+                    ownership::analyze(
+                        &self.env,
+                        &call.command,
+                        &call.cwd,
+                        &req.session_id,
+                        req.owned.as_ref(),
+                    )
+                } else {
+                    Analysis::default()
+                }
+            })
+        };
 
         // 0 builtin
         if let Some(hit) = self.builtin.check(&call) {
@@ -613,23 +634,46 @@ impl Inner {
                     } else {
                         format!("nah:{}", res.rule)
                     };
-                    if !shadowed {
-                        let mut out = decided(Decision::Deny, LAYER_NAH, &rule, &res.reason);
-                        out.warnings = warns;
-                        out.warnings.extend(res.warnings);
-                        return out;
+                    // The git operation nah blocks touches only what this
+                    // session or this command made: nah's block does not stand
+                    // and the pipeline goes on as if nah had delegated.
+                    let owned_target = match res.rule.as_str() {
+                        "git-worktree-discard" => own().worktree.waived(),
+                        "git-hard-reset" => own().discard.waived(),
+                        "git-force-push" => own().force_push.waived(),
+                        _ => None,
+                    };
+                    if let Some(what) = owned_target {
+                        warns.push(format!(
+                            "nah {} not applied: {what} was made by this session",
+                            res.rule
+                        ));
+                        shadow.push(ShadowVerdict {
+                            layer: LAYER_NAH.into(),
+                            decision: "deny".into(),
+                            rule,
+                        });
+                        warns.extend(res.warnings.iter().cloned());
+                        nah_res = Some(res);
+                    } else {
+                        if !shadowed {
+                            let mut out = decided(Decision::Deny, LAYER_NAH, &rule, &res.reason);
+                            out.warnings = warns;
+                            out.warnings.extend(res.warnings);
+                            return out;
+                        }
+                        warns.push(format!("shadow nah: would deny ({rule}): {}", res.reason));
+                        shadow.push(ShadowVerdict {
+                            layer: LAYER_NAH.into(),
+                            decision: "deny".into(),
+                            rule,
+                        });
+                        // The pipeline goes on as if nah had delegated: its warnings
+                        // and facts count. A Block result is a hole for the
+                        // permission rules (`parse_has_hole`), so they act as before.
+                        warns.extend(res.warnings.iter().cloned());
+                        nah_res = Some(res);
                     }
-                    warns.push(format!("shadow nah: would deny ({rule}): {}", res.reason));
-                    shadow.push(ShadowVerdict {
-                        layer: LAYER_NAH.into(),
-                        decision: "deny".into(),
-                        rule,
-                    });
-                    // The pipeline goes on as if nah had delegated: its warnings
-                    // and facts count. A Block result is a hole for the
-                    // permission rules (`parse_has_hole`), so they act as before.
-                    warns.extend(res.warnings.iter().cloned());
-                    nah_res = Some(res);
                 }
                 Ok(mut res) => {
                     warns.append(&mut res.warnings);
@@ -642,9 +686,30 @@ impl Inner {
         // decision wins and a regex rule wins a tie, except between two
         // allows, where the user's own permission rule is the one named (a
         // default allow such as `read-only-command` would hide it).
-        let regex_hit = self
+        let stops = |read: &Call| self.perms.stops(read);
+        let mut regex_hit = self
             .rules
-            .match_stopping(&call, nah_res.as_ref(), &|read| self.perms.stops(read));
+            .match_stopping(&call, nah_res.as_ref(), &stops, &[]);
+        // A rule about git work that is not the session's: when every git
+        // operation it names touches only what this session or command made,
+        // the rule does not apply, and the next rule that matches (`sudo`, say)
+        // still can.
+        let mut skipped: Vec<&str> = Vec::new();
+        while let Some(m) = &regex_hit {
+            let (family, rule) = match m.id.as_str() {
+                "git-discard" => (&own().discard, "git-discard"),
+                "git-force-push" => (&own().force_push, "git-force-push"),
+                _ => break,
+            };
+            let Some(what) = family.waived() else { break };
+            warns.push(format!(
+                "rule {rule} not applied: {what} was made by this session"
+            ));
+            skipped.push(rule);
+            regex_hit = self
+                .rules
+                .match_stopping(&call, nah_res.as_ref(), &stops, &skipped);
+        }
         let perm_hit = self.perms.check(&call, nah_res.as_ref());
         let perm_wins = match (&regex_hit, &perm_hit) {
             (Some(r), Some(p)) => {
@@ -672,7 +737,8 @@ impl Inner {
         // judge can pass it. A deny (nah, a rule) is stricter and went first.
         // Without nah's parse the fallback would ask too; this names the cause.
         if !matches!(verdict, Some((Decision::Deny, ..)))
-            && let Some(why) = self.critical_removal(&call, nah_res.as_ref(), &project_dir)
+            && let Some(why) =
+                self.critical_removal(&call, nah_res.as_ref(), &project_dir, &own().exempt)
         {
             let mut out = decided(Decision::Ask, LAYER_BUILTIN, "rm-critical", &why);
             out.warnings = warns;
@@ -739,6 +805,7 @@ impl Inner {
         call: &Call,
         nah_res: Option<&NahResult>,
         project_dir: &str,
+        exempt: &[String],
     ) -> Option<String> {
         if call.kind != rules::KIND_SHELL
             || call.command.is_empty()
@@ -751,8 +818,9 @@ impl Inner {
             .flat_map(|r| &r.calls)
             .filter_map(|c| c.argv.clone())
             .collect();
-        let commands: Vec<&str> = call.commands().collect();
-        let why = rules::critical_target(&self.env, &call.cwd, project_dir, &nah, &commands)?;
+        let commands: Vec<&str> = call.exec_commands().collect();
+        let why =
+            rules::critical_target(&self.env, &call.cwd, project_dir, &nah, &commands, exempt)?;
         Some(format!(
             "deletes a critical target: {why}; a human should confirm"
         ))

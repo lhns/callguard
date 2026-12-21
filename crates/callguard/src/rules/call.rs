@@ -23,6 +23,8 @@ pub struct CallInput {
     pub project_dir: String,
     pub context: BTreeMap<String, String>,
     pub unattended: bool,
+    /// The host's session id, "" if unknown.
+    pub session_id: String,
     /// Normalized directories that count as inside the project besides it.
     pub additional_dirs: Vec<String>,
 }
@@ -43,6 +45,13 @@ pub struct Call {
     /// The distinct values of the command field as the host sent them, before
     /// line continuations are joined. Allow rules need exactly one.
     pub raw_commands: Vec<String>,
+    /// `command` with the heredoc bodies removed that run nothing (see
+    /// [`shell_text::executed`]); equal to it when there are none. Deny and ask
+    /// rules and the destructive-command checks match this: the text that
+    /// executes, not the text that is only written somewhere.
+    pub exec_command: String,
+    /// `command_joined`, likewise; None if it equals `exec_command`.
+    pub exec_command_joined: Option<String>,
     /// The distinct non-empty strings of the `url` field (any letter case) and
     /// of a `urls` list, in field-name order. Other list entries are ignored.
     pub urls: Vec<String>,
@@ -79,6 +88,7 @@ pub struct Call {
     pub whole: String,
     pub context: BTreeMap<String, String>,
     pub unattended: bool,
+    pub session_id: String,
     pub cwd: String,
     pub project_dir: String,
     /// The directories that count as inside the project.
@@ -245,6 +255,12 @@ impl Call {
         std::iter::once(self.command.as_str()).chain(self.command_joined.as_deref())
     }
 
+    /// The spellings of the command that execute (see [`Call::exec_command`]):
+    /// what deny and ask matching reads. Allow rules read [`Call::commands`].
+    pub fn exec_commands(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.exec_command.as_str()).chain(self.exec_command_joined.as_deref())
+    }
+
     /// The path as written and as resolved, for deny and ask checks.
     pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
         self.path
@@ -293,6 +309,7 @@ impl Call {
             kind: kind.to_owned(),
             context: input.context,
             unattended: input.unattended,
+            session_id: input.session_id.clone(),
             cwd: input.cwd.clone(),
             project_dir: input.project_dir.clone(),
             ..Default::default()
@@ -345,6 +362,25 @@ impl Call {
             let joined = join_continuations(&all, "");
             if joined != c.command {
                 c.command_joined = Some(joined);
+            }
+            // Heredoc bodies go before the lines are joined: a body line that
+            // ends in a backslash must not swallow its terminator. PowerShell
+            // has no heredocs, and `execute_code` is not shell text.
+            if matches!(input.tool.as_str(), "PowerShell" | "execute_code") {
+                c.exec_command = c.command.clone();
+                c.exec_command_joined = c.command_joined.clone();
+            } else {
+                let stripped: Vec<String> = c
+                    .raw_commands
+                    .iter()
+                    .map(|r| shell_text::executed(r))
+                    .collect();
+                let all = stripped.join("\n");
+                c.exec_command = join_continuations(&all, " ");
+                let joined = join_continuations(&all, "");
+                if joined != c.exec_command {
+                    c.exec_command_joined = Some(joined);
+                }
             }
         }
         c.urls = urls_of(&c.fields);

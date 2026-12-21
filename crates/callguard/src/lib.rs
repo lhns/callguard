@@ -19,6 +19,7 @@ pub mod io_util;
 pub mod json_text;
 pub(crate) mod judge;
 pub mod nah;
+pub mod ownership;
 pub mod permissions;
 pub mod policy;
 pub mod redact;

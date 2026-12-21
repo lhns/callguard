@@ -11,7 +11,7 @@ pub struct Hit {
 }
 
 /// The files that carry hook and policy configuration.
-const PROTECTED_GLOBS: [&str; 12] = [
+const PROTECTED_GLOBS: [&str; 13] = [
     "**/.claude/settings.json",
     "**/.claude/settings.local.json",
     "**/.callguard/**",
@@ -25,6 +25,9 @@ const PROTECTED_GLOBS: [&str; 12] = [
     // The Claude instruction bridge's state: an agent that could add a path
     // there would pick which .md files go to the judge provider.
     "**/callguard/instructions/**",
+    // The ownership record: an agent that could add a path there would make
+    // anything "its own".
+    "**/callguard/sessions/**",
     // The user's backends file holds API keys and can send the judge anywhere.
     "**/callguard/backends.json",
 ];
@@ -37,7 +40,7 @@ const SECRET_READ_GLOBS: [&str; 1] = ["**/callguard/backends.json"];
 static PROTECTED_SHELL: LazyLock<Regex> = LazyLock::new(|| {
     builtin_regex(concat!(
         r"(?i)\.claude/(?:settings|[^/\s]*[*?\[])|\.callguard\b|/etc/callguard|programdata/callguard",
-        r"|\.hermes/(?:config\.yaml|shell-hooks-allowlist\.json|[^/\s]*[*?\[])|\.config/opencode/plugins|\.opencode/plugins|\.pi/(?:agent/)?extensions|callguard/instructions|callguard/backends\.json"
+        r"|\.hermes/(?:config\.yaml|shell-hooks-allowlist\.json|[^/\s]*[*?\[])|\.config/opencode/plugins|\.opencode/plugins|\.pi/(?:agent/)?extensions|callguard/instructions|callguard/sessions|callguard/backends\.json"
     ))
 });
 
@@ -87,7 +90,7 @@ const REMOVERS: [&str; 7] = ["rm", "rmdir", "rd", "del", "erase", "remove-item",
 /// The wrappers run the rest of their arguments as a command (shells with -c
 /// too). Returns the options that take a separate argument, and "#n" says that
 /// n positional arguments precede the command; None if `name` is no wrapper.
-fn wrapper(name: &str) -> Option<&'static [&'static str]> {
+pub(super) fn wrapper(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "sudo" => &[
             "-u",
@@ -152,7 +155,7 @@ fn command_flag(name: &str) -> Option<fn(&str) -> bool> {
 }
 
 /// The index of the command a wrapper at `toks[i - 1]` runs.
-fn skip_wrapper(toks: &[&str], mut i: usize, valued: &[&str]) -> usize {
+pub(super) fn skip_wrapper(toks: &[&str], mut i: usize, valued: &[&str]) -> usize {
     let mut positional = valued
         .iter()
         .find_map(|o| o.strip_prefix('#'))
@@ -180,7 +183,7 @@ fn skip_wrapper(toks: &[&str], mut i: usize, valued: &[&str]) -> usize {
 }
 
 /// A deletion command found at a command position.
-pub(super) struct Removal<'a> {
+pub(crate) struct Removal<'a> {
     pub recursive: bool,
     pub no_preserve_root: bool,
     /// The words that are neither options nor Windows switches.
@@ -190,7 +193,7 @@ pub(super) struct Removal<'a> {
 /// The deletion command `toks` runs (`rm`, `rmdir`, `Remove-Item`, ...) after
 /// wrappers such as sudo, timeout or `sh -c` and `VAR=value` prefixes, if it is
 /// one.
-pub(super) fn removal<'a>(toks: &[&'a str]) -> Option<Removal<'a>> {
+pub(crate) fn removal<'a>(toks: &[&'a str]) -> Option<Removal<'a>> {
     let mut i = 0;
     while i < toks.len() {
         let name = prog_name(toks[i], true);
@@ -271,6 +274,29 @@ pub(crate) fn rm_root(command: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether a command line recursively deletes something (`rm -r`,
+/// `Remove-Item -Recurse`, `rd /s`, `del /s`) or runs `git clean -fd`/`-fx`.
+fn deletes_recursively(command: &str) -> bool {
+    SEGMENT_SPLIT.split(command).any(|seg| {
+        let unquoted = seg.replace(['"', '\''], "");
+        let toks: Vec<&str> = unquoted.split_whitespace().collect();
+        if removal(&toks).is_some_and(|r| r.recursive) {
+            return true;
+        }
+        let Some(g) = toks.iter().position(|t| prog_name(t, true) == "git") else {
+            return false;
+        };
+        let rest = &toks[g + 1..];
+        let flags = |c: char| {
+            rest.iter()
+                .any(|t| t.starts_with('-') && !t.starts_with("--") && t[1..].contains(c))
+        };
+        rest.contains(&"clean")
+            && (rest.contains(&"--force") || flags('f'))
+            && (flags('d') || flags('x'))
+    })
 }
 
 /// Whether `command` runs `callguard trust` (anything but `--list`). Read from
@@ -490,8 +516,10 @@ impl Builtin {
                 );
             }
         }
+        // The destructive checks read the text that executes; self-protection
+        // reads everything, a heredoc body included.
         if c.kind == KIND_SHELL && !c.command.is_empty() {
-            if on("rm-root") && c.commands().any(rm_root) {
+            if on("rm-root") && c.exec_commands().any(rm_root) {
                 return hit(
                     "rm-root",
                     Decision::Deny,
@@ -499,7 +527,7 @@ impl Builtin {
                 );
             }
             if on("disk-wipe")
-                && c.commands()
+                && c.exec_commands()
                     .any(|cmd| DISK_WIPE.iter().any(|re| re.is_match(cmd)))
             {
                 return hit(
@@ -508,8 +536,21 @@ impl Builtin {
                     "command formats or overwrites a disk".into(),
                 );
             }
-            if on("fork-bomb") && c.commands().any(|cmd| FORK_BOMB.is_match(cmd)) {
+            if on("fork-bomb") && c.exec_commands().any(|cmd| FORK_BOMB.is_match(cmd)) {
                 return hit("fork-bomb", Decision::Deny, "fork bomb".into());
+            }
+            // Another session's scratch directory is that session's work.
+            if on("foreign-session-scratch")
+                && c.exec_commands().any(|cmd| {
+                    crate::ownership::names_foreign_scratch(cmd, &c.session_id)
+                        && deletes_recursively(cmd)
+                })
+            {
+                return hit(
+                    "foreign-session-scratch",
+                    Decision::Ask,
+                    "recursive delete in another session's Claude scratch directory; a human should confirm".into(),
+                );
             }
             if on("self-protect-shell") && c.commands().any(|cmd| self.names_protected(cmd)) {
                 return hit(

@@ -73,6 +73,7 @@ mod critical;
 pub(crate) use critical::find as critical_target;
 mod set;
 pub use set::*;
+pub(crate) mod shell_text;
 
 #[cfg(test)]
 mod tests;

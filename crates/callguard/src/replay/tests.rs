@@ -418,6 +418,7 @@ fn false_alarm_estimate_needs_five_labelled_flags() {
         tool: "Bash".into(),
         input_sha256: "".into(),
         cwd: "/".into(),
+        session: "".into(),
         cc: cc.into(),
         logged: Logged::default(),
         cmd0: "".into(),
@@ -554,4 +555,134 @@ fn summarize_notes_deadline_and_nah_errors() {
     v.warnings.clear();
     v.reason = "ok".into();
     assert_eq!(summarize(&v, None, Duration::ZERO).note, "");
+}
+
+// --- what a session made earlier ---------------------------------------------------
+
+fn session_corpus(rows: &[(u32, &str, &str, &str)]) -> String {
+    // (row, session, command, cc)
+    let mut out = String::new();
+    for (row, session, cmd, cc) in rows {
+        let input = serde_json::json!({ "command": cmd });
+        out.push_str(
+            &serde_json::json!({
+                "row": row, "tool_use_id": format!("toolu_{row}"), "tool": "Bash",
+                "session_id": session, "input_sha256": format!("sha-{input}"),
+                "input": input, "cwd": "/work/p", "cc": cc,
+                "logged": {"decision": "ask", "layer": "rules", "rule": "git-force-push"},
+            })
+            .to_string(),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+const PUSH: &str = "git push --force origin feat";
+
+#[test]
+fn a_row_is_decided_again_with_what_its_session_had_made_by_then() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cases.jsonl");
+    std::fs::write(
+        &path,
+        session_corpus(&[
+            // Before the branch exists: not owned.
+            (1, "s1", PUSH, "ran"),
+            (2, "s1", "git worktree add -b feat /cgown/wt", "ran"),
+            (3, "s1", PUSH, "ran"),
+            // Another session never made it.
+            (4, "s2", PUSH, "ran"),
+            // A call that did not run made nothing.
+            (5, "s3", "git worktree add -b feat /cgown/w3", "classifier"),
+            (6, "s3", PUSH, "ran"),
+        ]),
+    )
+    .unwrap();
+    // Only the pushes in scope: the creation is before the scope, and the
+    // sample would drop it too. The whole corpus is read for the record.
+    let mut cases = load_cases(
+        &path,
+        &Scope {
+            from_row: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cases.len(), 4);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (eng, timed) = engine(&calls);
+    let out = dir.path().join("rows.jsonl");
+    let r = run(
+        &cases,
+        &opts(&path, Some(out.clone()), false),
+        &eng,
+        &timed,
+        &mut no_progress,
+    )
+    .unwrap();
+    // The first pass sees no record: the three pushes of different sessions
+    // are three keys, all flagged.
+    let rules: Vec<&str> = cases
+        .iter()
+        .filter(|c| {
+            &*c.tool_use_id == "toolu_3"
+                || &*c.tool_use_id == "toolu_4"
+                || &*c.tool_use_id == "toolu_6"
+        })
+        .map(|c| r.results[&c.key].rule.as_str())
+        .collect();
+    assert_eq!(rules, ["git-force-push"; 3]);
+    // The three flagged rows are decided again, each under a key of its own;
+    // only row 3 changes.
+    let mut rows: Vec<u32> = r.rekeys.keys().copied().collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [3, 4, 6]);
+    apply_rekeys(&mut cases, &r.rekeys);
+    let rule = |tuid: &str| {
+        let c = cases.iter().find(|c| &*c.tool_use_id == tuid).unwrap();
+        r.results[&c.key].clone()
+    };
+    let owned = rule("toolu_3");
+    assert_ne!(owned.rule, "git-force-push", "{owned:?}");
+    assert!(owned.note.contains("owned"), "{owned:?}");
+    assert_eq!(rule("toolu_4").rule, "git-force-push");
+    assert_eq!(rule("toolu_6").rule, "git-force-push");
+    // Row 3 is in the rows file twice, and the second line is what scoring reads.
+    let keys = read_row_keys(&out).unwrap();
+    assert_eq!(keys[&3], cases.iter().find(|c| c.row == 3).unwrap().key);
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(text.lines().filter(|l| l.contains("\"row\":3,")).count(), 2);
+
+    // Resumed: nothing is decided again.
+    let before = calls.load(Ordering::SeqCst);
+    let mut cases2 = load_cases(
+        &path,
+        &Scope {
+            from_row: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r2 = run(
+        &cases2,
+        &opts(&path, Some(out), true),
+        &eng,
+        &timed,
+        &mut no_progress,
+    )
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), before);
+    apply_rekeys(&mut cases2, &r2.rekeys);
+    assert_eq!(
+        r2.results[&cases2.iter().find(|c| c.row == 3).unwrap().key].rule,
+        owned.rule
+    );
+}
+
+#[test]
+fn the_session_is_part_of_the_key() {
+    let k = |s: &str| key_of("Bash", "sha", "/w", s);
+    assert_eq!(k("a"), k("a"));
+    assert_ne!(k("a"), k("b"));
 }

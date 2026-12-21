@@ -396,6 +396,62 @@ fn instructions_loaded_never_blocks_or_speaks_even_when_it_cannot_write() {
     }
 }
 
+fn bash_event(session: &str, cwd: &str, cmd: &str) -> String {
+    serde_json::json!({
+        "session_id": session, "cwd": cwd, "hook_event_name": "PreToolUse",
+        "tool_name": "Bash", "tool_input": {"command": cmd}, "tool_use_id": "t1",
+    })
+    .to_string()
+}
+
+#[test]
+fn the_hook_records_what_a_session_makes_and_hands_it_to_the_next_call() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("sessions");
+    let opt = Options {
+        sessions_dir: Some(state.clone()),
+        ..Default::default()
+    };
+    let (d, got) = capture(verdict(Decision::Allow, true));
+    let make = bash_event("s1", "/work/p", "git worktree add -b feat /cgown/wt");
+    run_claude(&make, &opt, &d);
+    // The call that made it did not see it; the next one does, in the same
+    // session only.
+    assert!(seen(&got).owned.is_some_and(|o| o.is_empty()));
+    run_claude(&bash_event("s1", "/work/p", "ls"), &opt, &d);
+    let owned = seen(&got).owned.expect("a record is loaded");
+    assert_eq!(owned.paths, ["/cgown/wt"]);
+    assert_eq!(owned.branches, [("/work/p".to_owned(), "feat".to_owned())]);
+    run_claude(&bash_event("s2", "/work/p", "ls"), &opt, &d);
+    assert!(seen(&got).owned.is_some_and(|o| o.is_empty()));
+    // A denied call will not run: nothing is recorded.
+    let (deny, _) = capture(verdict(Decision::Deny, true));
+    run_claude(
+        &bash_event("s3", "/work/p", "git checkout -b b3"),
+        &opt,
+        &deny,
+    );
+    run_claude(&bash_event("s3", "/work/p", "ls"), &opt, &d);
+    assert!(seen(&got).owned.is_some_and(|o| o.is_empty()));
+    // Off without a directory.
+    run_claude(&make, &Options::default(), &d);
+    assert!(seen(&got).owned.is_none());
+}
+
+#[test]
+fn a_record_that_cannot_be_written_does_not_stop_the_call() {
+    let t = tempfile::tempdir().unwrap();
+    let blocker = t.path().join("sessions");
+    std::fs::write(&blocker, "x").unwrap();
+    let opt = Options {
+        sessions_dir: Some(blocker),
+        ..Default::default()
+    };
+    let (d, _) = capture(verdict(Decision::Ask, true));
+    let (out, err, code) = run_claude(&bash_event("s1", "/work/p", "git checkout -b b"), &opt, &d);
+    assert_claude_safe(&out, &err, code, "ask");
+}
+
 type Reviews = Arc<Mutex<Vec<SubagentReport>>>;
 
 fn reviewer(r: Review) -> (impl Fn(&SubagentReport) -> Review + Sync, Reviews) {

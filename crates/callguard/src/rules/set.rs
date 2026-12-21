@@ -9,6 +9,9 @@ struct Compiled {
     /// `rule.decision`, parsed.
     decision: Decision,
     command: Option<Regex>,
+    /// Code that matches in addition to the command regex (see
+    /// [`compile_rule`]).
+    command_check: Option<fn(&str) -> bool>,
     url: Option<Regex>,
     hosts: Vec<String>,
     fields: BTreeMap<String, Regex>,
@@ -41,14 +44,20 @@ impl Compiled {
         }
         // A regex rule reads every spelling of the command (see
         // `Call::command_joined`): deny and ask fire on any, allow needs all.
+        // Deny and ask read the text that executes (heredoc bodies that run
+        // nothing are left out), allow the whole text, which is stricter.
         let allow = self.decision == Decision::Allow;
-        if let Some(re) = &self.command {
-            let hit = |c: &str| !c.is_empty() && re.is_match(c);
+        if self.command.is_some() || self.command_check.is_some() {
+            let hit = |c: &str| {
+                !c.is_empty()
+                    && (self.command.as_ref().is_some_and(|re| re.is_match(c))
+                        || self.command_check.is_some_and(|f| f(c)))
+            };
             if call.command.is_empty()
                 || if allow {
                     !call.commands().all(hit)
                 } else {
-                    !call.commands().any(hit)
+                    !call.exec_commands().any(hit)
                 }
             {
                 return false;
@@ -169,6 +178,7 @@ fn compile_rule(r: &policy::Rule, env: &Env) -> Result<Compiled, String> {
         rule: r.clone(),
         decision,
         command: None,
+        command_check: None,
         url: None,
         hosts: m.host.clone(),
         fields: BTreeMap::new(),
@@ -177,6 +187,11 @@ fn compile_rule(r: &policy::Rule, env: &Env) -> Result<Compiled, String> {
     };
     if !m.command.is_empty() {
         c.command = Some(re(&m.command, "match.command".into())?);
+        // The default `pipe-to-shell` pattern also runs code: a regex cannot
+        // tell `curl x | python -c '...'` (data) from `curl x | python -`.
+        if m.command == crate::policy::PIPE_TO_SHELL_RE {
+            c.command_check = Some(shell_text::pipe_to_shell);
+        }
     }
     if !m.url.is_empty() {
         c.url = Some(re(&m.url, "match.url".into())?);
@@ -251,23 +266,25 @@ impl Set {
     /// [`Set::match_call`] with nah's answer for the call, if there is one.
     #[cfg(test)]
     pub(crate) fn match_with(&self, call: &Call, nah: Option<&NahResult>) -> Option<Matched> {
-        self.match_stopping(call, nah, &|_| false)
+        self.match_stopping(call, nah, &|_| false, &[])
     }
 
     /// [`Set::match_with`], where `stops` says whether a deny or ask permission
-    /// rule would stop the given `Read` call (the read-only commands need it).
+    /// rule would stop the given `Read` call (the read-only commands need it),
+    /// and the rules named in `skip` do not take part (ownership waived them).
     pub(crate) fn match_stopping(
         &self,
         call: &Call,
         nah: Option<&NahResult>,
         stops: &dyn Fn(&Call) -> bool,
+        skip: &[&str],
     ) -> Option<Matched> {
         // Parsed at most once, however many rules ask.
         let cell = std::cell::OnceCell::new();
         let read_only = || *cell.get_or_init(|| self.read_only(call, nah, stops));
         let mut best: Option<&Compiled> = None;
         for c in &self.rules {
-            if !c.matches(call, &read_only) {
+            if skip.contains(&c.rule.id.as_str()) || !c.matches(call, &read_only) {
                 continue;
             }
             if best.is_none_or(|b| c.decision > b.decision) {

@@ -42,6 +42,12 @@ pub fn default_dir() -> Option<PathBuf> {
 /// most 100 characters), so it cannot name another directory; None if nothing
 /// is left.
 fn session_file(dir: &Path, session_id: &str) -> Option<PathBuf> {
+    session_file_name(session_id).map(|n| dir.join(format!("{n}.txt")))
+}
+
+/// The file name (without extension) for a session; shared with the ownership
+/// record.
+pub(crate) fn session_file_name(session_id: &str) -> Option<String> {
     let id: String = session_id
         .chars()
         .take(100)
@@ -59,9 +65,9 @@ fn session_file(dir: &Path, session_id: &str) -> Option<PathBuf> {
     // Two ids that reduce to the same name must not share a file.
     if id != session_id {
         let sum = hex::encode(sha2::Sha256::digest(session_id.as_bytes()));
-        return Some(dir.join(format!("{id}-{}.txt", &sum[..8])));
+        return Some(format!("{id}-{}", &sum[..8]));
     }
-    Some(dir.join(format!("{id}.txt")))
+    Some(id)
 }
 
 /// Appends `file_path` to the session's file unless it is there already, and

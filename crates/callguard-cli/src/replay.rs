@@ -25,7 +25,7 @@ Flags:
   --labels FILE      labels JSONL (repeatable)
   --from-row N       first row (default 1)
   --to-row N         last row (default: the end)
-  --sample N         a random subset of N unique keys (tool, input, cwd)
+  --sample N         a random subset of N unique keys (tool, input, cwd, session)
   --seed S           seed of --sample and --sheet (default 1)
   --tool NAME        only this tool
   --concurrency N    parallel decisions (default 2)
@@ -118,7 +118,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         seed: f.int("seed", 1) as u64,
     };
     let corpus = PathBuf::from(&cases_path);
-    let cases = match replay::load_cases(&corpus, &scope) {
+    let mut cases = match replay::load_cases(&corpus, &scope) {
         Ok(c) => c,
         Err(e) => return fail(stderr, e.to_string()),
     };
@@ -137,8 +137,11 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
 
     let (results, wall, policy_rev) = if score_only {
         let path = rows_out.as_ref().expect("checked above");
-        match replay::read_rows(path) {
-            Ok(r) => (r, None, "n/a (score-only)".to_owned()),
+        match replay::read_rows(path).and_then(|r| Ok((r, replay::read_row_keys(path)?))) {
+            Ok((r, keys)) => {
+                replay::apply_rekeys(&mut cases, &keys);
+                (r, None, "n/a (score-only)".to_owned())
+            }
             Err(e) => return fail(stderr, e.to_string()),
         }
     } else {
@@ -175,7 +178,17 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             }
         };
         match replay::run(&cases, &opts, &eng, &timed, &mut progress) {
-            Ok(o) => (o.results, Some(o.wall), eng.policy_rev().to_owned()),
+            Ok(o) => {
+                replay::apply_rekeys(&mut cases, &o.rekeys);
+                if !o.rekeys.is_empty() {
+                    let _ = writeln!(
+                        stderr,
+                        "{} rows decided again with what their session had made",
+                        o.rekeys.len()
+                    );
+                }
+                (o.results, Some(o.wall), eng.policy_rev().to_owned())
+            }
             Err(e) => return fail(stderr, e.to_string()),
         }
     };

@@ -35,6 +35,11 @@ claude also answers InstructionsLoaded events (register the hook for them
 too; it prints nothing): the loaded file paths are recorded per session in
 <state dir>/callguard/instructions/ and their text goes to the llm judge as
 unverified context.
+
+claude also records what a session itself makes (git worktrees, clones, branches
+and files it creates) in <state dir>/callguard/sessions/. A force push, a
+`git reset --hard` or a worktree removal that touches only those things is not
+flagged by the git rules.
 ";
 
 /// Runs a hook adapter. Usage errors exit 2: Claude and Hermes treat exit 2 as
@@ -112,6 +117,9 @@ pub fn run(
         // Beside the default decision log, whatever --log says.
         instructions_dir: (name == "claude")
             .then(callguard::instructions::default_dir)
+            .flatten(),
+        sessions_dir: (name == "claude")
+            .then(callguard::ownership::default_dir)
             .flatten(),
     };
     let policy_path = f.opt_str("policy");

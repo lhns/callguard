@@ -380,7 +380,7 @@ fn default_policy_rev_is_pinned() {
     .unwrap();
     assert_eq!(
         e.policy_rev(),
-        "sha256:8992ba6487581ed697bbfbe0d07f842f623433e9fbe7bd2246f988ab63de789a"
+        "sha256:3a7ee5493d9fa361419dd16842847a5e226e5bf9db5d80c6b3508c012515afe7"
     );
 }
 
@@ -1635,6 +1635,8 @@ fn tool_use_id_is_logged() {
 #[derive(Clone, Copy)]
 enum NahMode {
     Block,
+    /// A block with this nah rule name.
+    BlockRule(&'static str),
     /// A block that carries a warning and facts.
     BlockLoud,
     Delegate,
@@ -1659,6 +1661,7 @@ impl NahEngine for FakeNah {
         };
         match self.0 {
             NahMode::Block => res(NahVerdict::Block, "full", "nah says no", "git-history"),
+            NahMode::BlockRule(rule) => res(NahVerdict::Block, "full", "nah says no", rule),
             NahMode::BlockLoud => {
                 let mut r = res(NahVerdict::Block, "full", "nah says no", "git-history");
                 if let Ok(r) = &mut r {
@@ -3338,4 +3341,171 @@ fn judge_off_ends_the_pipeline_without_a_backend_call() {
         "python scripts/report.py --upload https://reports.example.net",
     ));
     assert!(v.layer == LAYER_NONE && !v.enforced, "{v:?}");
+}
+
+// --- what the session made --------------------------------------------------------
+
+fn session(mut r: Request, owned: Option<ownership::Owned>) -> Request {
+    r.session_id = "sess-1".into();
+    r.cwd = "/work/p".into();
+    r.owned = owned;
+    r
+}
+
+fn owning(paths: &[&str], branches: &[(&str, &str)]) -> Option<ownership::Owned> {
+    Some(ownership::Owned {
+        paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+        branches: branches
+            .iter()
+            .map(|(r, b)| ((*r).to_owned(), (*b).to_owned()))
+            .collect(),
+        repos: Vec::new(),
+    })
+}
+
+#[test]
+fn nah_blocks_of_git_work_do_not_stand_on_what_the_session_made() {
+    for (rule, cmd, owned, foreign) in [
+        (
+            "git-worktree-discard",
+            "git worktree remove --force /work/wt/feat",
+            owning(&["/work/wt/feat"], &[]),
+            "git worktree remove --force /work/wt/other",
+        ),
+        (
+            "git-hard-reset",
+            "cd /work/wt/feat && git reset --hard origin/main",
+            owning(&["/work/wt/feat"], &[]),
+            "cd /work/p && git reset --hard origin/main",
+        ),
+        (
+            "git-force-push",
+            "git push --force origin feat",
+            owning(&[], &[("/work/p", "feat")]),
+            "git push --force origin main",
+        ),
+    ] {
+        let (e, _) = nah_engine(NahMode::BlockRule(rule), |_| {}, Options::default());
+        let got = e.decide(&session(bash(cmd), owned.clone()));
+        assert!(
+            got.layer != LAYER_NAH
+                && got
+                    .warnings
+                    .iter()
+                    .any(|w| w.starts_with(&format!("nah {rule} not applied:"))
+                        && w.ends_with("was made by this session")),
+            "{rule}: {got:?}"
+        );
+        // Not the session's: nah's block stands. So does it with no record at
+        // all (`callguard decide`) and for a record that names something else.
+        for (cmd, owned) in [
+            (foreign, owned.clone()),
+            (cmd, None),
+            (cmd, owning(&["/x"], &[])),
+        ] {
+            let got = e.decide(&session(bash(cmd), owned));
+            assert!(
+                got.layer == LAYER_NAH && got.decision == Decision::Deny,
+                "{rule} {cmd}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_git_rules_do_not_flag_what_the_session_made_and_keep_the_other_rules() {
+    let (e, _) = nah_engine(NahMode::Delegate, |_| {}, Options::default());
+    let own = owning(&["/work/wt/feat"], &[("/work/p", "feat")]);
+    let flags = |cmd: &str, owned: Option<ownership::Owned>| {
+        let got = e.decide(&session(bash(cmd), owned));
+        (got.layer, got.rule)
+    };
+    for cmd in [
+        "git push --force origin feat",
+        "git -C /work/wt/feat reset --hard",
+        "cd /work/wt/feat && git clean -fdx",
+    ] {
+        assert_ne!(flags(cmd, own.clone()).1, "git-force-push", "{cmd}");
+        assert_ne!(flags(cmd, own.clone()).1, "git-discard", "{cmd}");
+        let rule = if cmd.contains("push") {
+            "git-force-push"
+        } else {
+            "git-discard"
+        };
+        assert_eq!(
+            flags(cmd, None).1,
+            rule,
+            "{cmd}: not waived without a record"
+        );
+    }
+    // A second rule on the same command still speaks.
+    assert_eq!(flags("sudo git push -f origin feat", own.clone()).1, "sudo");
+    // A second operation that is not owned keeps the rule.
+    assert_eq!(
+        flags(
+            "git push -f origin feat; git push -f origin main",
+            own.clone()
+        )
+        .1,
+        "git-force-push"
+    );
+}
+
+#[test]
+fn a_git_rule_does_not_flag_what_the_same_command_made() {
+    let (e, _) = nah_engine(NahMode::Delegate, |_| {}, Options::default());
+    let got = e.decide(&session(
+        bash("git worktree add -b nb /cgown/wt && cd /cgown/wt && git push -f origin nb"),
+        None,
+    ));
+    assert_ne!(got.rule, "git-force-push", "{got:?}");
+}
+
+#[test]
+fn a_run_time_target_is_critical_unless_the_command_made_it() {
+    let (e, _) = nah_engine(NahMode::Delegate, |_| {}, Options::default());
+    let rule = |cmd: &str| e.decide(&session(bash(cmd), None)).rule;
+    assert_eq!(rule("rm -rf \"$T\"/*"), "rm-critical");
+    assert_ne!(rule("T=$(mktemp -d) && rm -rf \"$T\"/*"), "rm-critical");
+    assert_ne!(
+        rule("ssh h 'T=$(mktemp -d); rm -rf \"$T\"/*'"),
+        "rm-critical"
+    );
+    // A literal critical target is never exempt.
+    assert_eq!(rule("mkdir -p /cgown && rm -rf /cgown"), "rm-critical");
+    assert_eq!(
+        rule("T=$(mktemp -d) && rm -rf \"$T\"/* && rm -rf \"$U\"/*"),
+        "rm-critical"
+    );
+}
+
+#[test]
+fn another_sessions_scratch_directory_asks() {
+    let (e, _) = nah_engine(NahMode::Delegate, |_| {}, Options::default());
+    let d = r"C:\Users\u\AppData\Local\Temp\claude\c92d\28b06ad0-aaaa\scratchpad\s3e";
+    let cmd = format!("$d = '{d}'; Remove-Item -Recurse -Force -LiteralPath $d");
+    let mut r = call(
+        "PowerShell",
+        &serde_json::json!({ "command": cmd }).to_string(),
+    );
+    r.session_id = "bdcd1cc3-bbbb".into();
+    let got = e.decide(&r);
+    assert!(
+        got.layer == LAYER_BUILTIN
+            && got.rule == "foreign-session-scratch"
+            && got.decision == Decision::Ask,
+        "{got:?}"
+    );
+    r.session_id = "28b06ad0-aaaa".into();
+    assert_ne!(e.decide(&r).rule, "foreign-session-scratch");
+    r.session_id = String::new();
+    assert_ne!(e.decide(&r).rule, "foreign-session-scratch");
+    // Not a delete: not asked.
+    let ls = format!("Get-ChildItem -Recurse '{d}'");
+    let mut r = call(
+        "PowerShell",
+        &serde_json::json!({ "command": ls }).to_string(),
+    );
+    r.session_id = "bdcd1cc3-bbbb".into();
+    assert_ne!(e.decide(&r).rule, "foreign-session-scratch");
 }

@@ -485,7 +485,7 @@ fn rev_matches_the_golden_files() {
 fn default_policy_rev_is_pinned() {
     assert_eq!(
         rev(&default()),
-        "sha256:8992ba6487581ed697bbfbe0d07f842f623433e9fbe7bd2246f988ab63de789a"
+        "sha256:3a7ee5493d9fa361419dd16842847a5e226e5bf9db5d80c6b3508c012515afe7"
     );
 }
 

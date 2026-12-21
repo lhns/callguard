@@ -22,6 +22,7 @@ pub(crate) const BUILTIN_IDS: &[&str] = &[
     "rm-critical",
     "disk-wipe",
     "fork-bomb",
+    "foreign-session-scratch",
     "self-protect-write",
     "self-protect-shell",
 ];

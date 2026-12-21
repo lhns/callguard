@@ -180,6 +180,10 @@ Regex rules with ids, on the command, URL, path or a field, running after nah. `
 - `read-only-command`: `ls`, `cat`, `grep`, `git status` and so on, with a flag allowlist, on files inside the project.
 - `docs-fetch`: WebFetch of about 30 documentation hosts over `https`.
 
+Deny and ask rules read what a command executes, not what it contains: the body of a heredoc that is only written to a file (`cat > ci.yml <<EOF`) is left out, and `pipe-to-shell` fires on a download piped into something that runs its input (`curl x | sh`, `| python -`), not on `curl x | python -c '...'` or `| jq`. Allow rules and the self-protection checks read the whole text.
+
+Git rules know what the session made: a `git worktree remove`, `git reset --hard`, `git clean -f` or force push that touches only worktrees, clones and branches that the session created itself (callguard's own record of its earlier calls, kept per session under `<state dir>/callguard/sessions/`) or the session's own Claude scratch directory is not flagged by `git-discard`, `git-force-push` or nah's `git-worktree-discard`, `git-hard-reset` and `git-force-push`. Everything else stays as it was. The built-in **`foreign-session-scratch`** asks before a recursive delete in another session's Claude scratch directory (`.../Temp/claude/<id>/<other session id>/...`).
+
 One built-in matters here: **`rm-critical`** makes deleting a root, home, a drive, the working directory or a parent of it ask a human, whatever an allow rule or the judge says. Deny rules and nah's blocks still win.
 
 ### Permission rules

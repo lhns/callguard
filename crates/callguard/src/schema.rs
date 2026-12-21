@@ -136,6 +136,12 @@ pub struct Request {
     /// characters per call, and only for calls it sees in its transcript.
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "nullable")]
     pub notes: Vec<Note>,
+    /// What this session made, from callguard's own record of its earlier
+    /// calls (see [`crate::ownership`]). Never read from JSON: a host must not
+    /// be able to claim ownership. The Claude hook fills it; `callguard
+    /// decide` leaves it None.
+    #[serde(skip)]
+    pub owned: Option<crate::ownership::Owned>,
 }
 
 /// A host annotation on the result of an earlier tool call.

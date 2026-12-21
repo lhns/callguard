@@ -300,9 +300,11 @@ macro_rules! secret_shell_re {
     };
 }
 
+/// The substitution forms of `pipe-to-shell`. The pipe form (a fetch piped into
+/// a stage that runs its stdin) is code, `rules::shell_text::pipe_to_shell`,
+/// which the rule runs when its command is exactly this pattern.
 pub(crate) const PIPE_TO_SHELL_RE: &str = concat!(
-    r#"(?i)\b(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|]*(?:\|[^|][^|]*)*?\|\s*(?:(?:sudo|doas|env)(?:\s+-\S+)*\s+)?(?:\S*/)?(?:sh|bash|zsh|dash|python3?|perl|ruby|node|iex|invoke-expression)\b"#,
-    r#"|(?i)\b(?:sh|bash|zsh|dash)\s+(?:-c\s+)?["']?\$\(\s*(?:curl|wget)\b"#,
+    r#"(?i)\b(?:sh|bash|zsh|dash)\s+(?:-c\s+)?["']?\$\(\s*(?:curl|wget)\b"#,
     r"|(?i)\b(?:sh|bash|zsh|dash)\s+<\(\s*(?:curl|wget)\b"
 );
 pub(crate) const GIT_FORCE_PUSH_RE: &str = r"\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*(?:\s--force(?:-with-lease)?\b|\s-[a-zA-Z]*f[a-zA-Z]*(?:\s|$)|\s\+\S)";

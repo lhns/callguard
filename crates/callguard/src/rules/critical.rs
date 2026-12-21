@@ -133,19 +133,24 @@ struct Scan<'a> {
     project: &'a str,
     /// Variables assigned the working or project directory in the command.
     tainted: Vec<String>,
+    /// Targets (as written) that are a variable set from `mktemp`, or a path,
+    /// that the same command made (see `ownership`). Their run-time and glob
+    /// shapes do not count; a literal critical path still does.
+    exempt: &'a [String],
 }
 
 /// Why `commands` (raw text) or `nah` (the argv nah found, nested ones
 /// included) delete something critical, if they do. Relative targets resolve
 /// against `cwd`. The raw text is read without a shell parse, so a form it
 /// cannot spell is not found there; Windows 8.3 short names (`USERNA~1`) are
-/// not expanded at all.
+/// not expanded at all. `exempt` lists the targets the command made itself.
 pub(crate) fn find(
     env: &Env,
     cwd: &str,
     project: &str,
     nah: &[Vec<String>],
     commands: &[&str],
+    exempt: &[String],
 ) -> Option<String> {
     let tainted = commands
         .iter()
@@ -156,6 +161,7 @@ pub(crate) fn find(
         cwd,
         project,
         tainted,
+        exempt,
     };
     // `bash -c 'rm -rf /usr'` hands the script over as one word.
     let mut argvs = nah.to_vec();
@@ -214,6 +220,9 @@ impl Scan<'_> {
 
     fn target(&self, t: &str, recursive: bool, cd: bool, lenient: bool) -> Option<&'static str> {
         const SUBST: &str = "only the output of a command";
+        if self.exempt.iter().any(|e| e == t) {
+            return self.made_by_the_command(t, cd);
+        }
         if t.is_empty() {
             return (!lenient && recursive).then_some(SUBST);
         }
@@ -232,6 +241,21 @@ impl Scan<'_> {
             return self.path_target(prefix, cd);
         }
         self.path_target(&t, cd)
+    }
+
+    /// A target the command made itself: a variable set from `mktemp` is never
+    /// critical; a path still is when its literal form is (`cd` and the glob
+    /// shapes are the command's own business).
+    fn made_by_the_command(&self, t: &str, cd: bool) -> Option<&'static str> {
+        if t.starts_with('$') {
+            return None;
+        }
+        let t = t.replace('\\', "/");
+        let base = t
+            .strip_suffix("/*")
+            .or_else(|| t.strip_suffix('/'))
+            .unwrap_or(&t);
+        self.path_target(base, cd)
     }
 
     fn path_target(&self, t: &str, cd: bool) -> Option<&'static str> {
@@ -390,7 +414,7 @@ mod tests {
     }
 
     fn crit(e: &Host, cmd: &str) -> bool {
-        find(&e.0, e.1, e.2, &[], &[cmd]).is_some()
+        find(&e.0, e.1, e.2, &[], &[cmd], &[]).is_some()
     }
 
     fn crit_nah(e: &Host, cmd: &str, nah: &[&[&str]]) -> bool {
@@ -398,7 +422,7 @@ mod tests {
             .iter()
             .map(|a| a.iter().map(|s| (*s).to_owned()).collect())
             .collect();
-        find(&e.0, e.1, e.2, &nah, &[cmd]).is_some()
+        find(&e.0, e.1, e.2, &nah, &[cmd], &[]).is_some()
     }
 
     /// Forms that mean the same on either host.
@@ -631,7 +655,7 @@ mod tests {
     #[test]
     fn the_reason_names_the_target() {
         let u = unix();
-        let why = find(&u.0, u.1, u.2, &[], &["rm -rf /usr"]).unwrap();
+        let why = find(&u.0, u.1, u.2, &[], &["rm -rf /usr"], &[]).unwrap();
         assert!(why.contains("/usr"), "{why}");
     }
 }

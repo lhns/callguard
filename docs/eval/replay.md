@@ -31,7 +31,7 @@ Pass `--policy` the file the hook is given (the system policy). Without it the p
 | `--policy FILE` | system policy file |
 | `--labels FILE` | labels JSONL, repeatable; a later file wins per row |
 | `--from-row N`, `--to-row N` | row range |
-| `--sample N --seed S` | a random subset of N unique keys (so a rare input is as likely as a common one) |
+| `--sample N --seed S` | a random subset of N unique keys (so a rare input is as likely as a common one); the session is part of the key, so the same seed picks other rows than before it was |
 | `--tool NAME` | only this tool |
 | `--concurrency N` | parallel decisions, default 2 (each runs nah in a thread with a large stack) |
 | `--rows-out FILE` | per-row results, JSONL, appended as keys finish |
@@ -41,7 +41,9 @@ Pass `--policy` the file the hook is given (the system policy). Without it the p
 | `--json` | the report as JSON on stdout |
 | `--sheet FILE --sheet-n K` | a labelling sheet (see below) |
 
-**Dedupe.** The key is (tool, `input_sha256`, cwd). Each key runs once and its result is written for every row with that key. Keys with no cwd (no transcript found) or no input are not run and are recorded with the note `no_cwd` or `no_input`: nah needs a working directory, and a verdict without one says nothing.
+**Dedupe.** The key is (tool, `input_sha256`, cwd, session): what a session made earlier can change a verdict, so the same call in two sessions is two keys. Each key runs once, without the session's record, and its result is written for every row with that key.
+
+**Ownership pass.** The rows whose result names `nah:git-worktree-discard`, `nah:git-hard-reset`, `nah:git-force-push`, `git-discard` or `git-force-push` (as the verdict or as a shadowed nah block) are decided again. One pass over the whole corpus in row order, scope and sample ignored (a creation outside the sample still counts), builds each session's record with `ownership::record`, the function the live hook uses, over the calls the log holds (a call whose Claude Code outcome is `classifier`, `user_rejected` or `safety_check`, or whose logged verdict is a deny, made nothing). Each such row is decided with the record as of the row before it and gets a key of its own, so its rows-file line is a second line for the row and the later line wins (`--score-only` reads the later one). A re-decided result carries the note `owned` when ownership waived a rule or nah's block. Dedupe stays correct because only these rows depend on the history and each is decided alone. `--resume` skips them when their line is there. The ownership pass checks the file system for what exists (a branch, a directory): the same drift as nah's (section 5). Keys with no cwd (no transcript found) or no input are not run and are recorded with the note `no_cwd` or `no_input`: nah needs a working directory, and a verdict without one says nothing.
 
 **Rows file.** One JSON object per row, fields in this order: `row, tool_use_id, tool, key, decision, layer, rule, shadow, nah_ms, total_ms, note`. No inputs. `nah_ms` is null when nah was not reached (builtin decided first); `total_ms` is the whole `decide`. `note` holds `deadline` (the call hit the policy deadline), `nah: <error>` (nah gave no analysis; truncated), `internal: ...`, `crashed`, `no_cwd`, `no_input`. Verdicts are stable between runs of the same build on the same file system; the times are not. Lines come in completion order, so key the comparison on `row`.
 

@@ -47,6 +47,9 @@ pub struct Options {
     /// Claude only: where `InstructionsLoaded` events are recorded and where
     /// PreToolUse reads them from (see [`crate::instructions`]). None = off.
     pub instructions_dir: Option<std::path::PathBuf>,
+    /// Claude only: where the record of what each session made is kept (see
+    /// [`crate::ownership`]). None = off.
+    pub sessions_dir: Option<std::path::PathBuf>,
     /// Claude only: review sub-agent reports in `permission_mode` auto too
     /// (`--review-in-auto`); Claude reviews them itself there.
     pub review_in_auto: bool,
@@ -304,6 +307,27 @@ fn claude_instructions(opt: &Options, session_id: &str) -> String {
     .unwrap_or_default()
 }
 
+/// What the session made, from the hook's own record; empty on any failure.
+fn claude_owned(opt: &Options, session_id: &str) -> Option<crate::ownership::Owned> {
+    let dir = opt.sessions_dir.as_ref()?;
+    catch_unwind(AssertUnwindSafe(|| crate::ownership::load(dir, session_id))).ok()
+}
+
+/// Appends what the call makes to the session's record, unless the call was
+/// denied (it will not run). An asked call is recorded: a call the user
+/// rejects leaves a path nobody made on the list, which is the known limit.
+/// Never fails and never panics out.
+fn record_owned(opt: &Options, req: &Request, v: &Verdict) {
+    let Some(dir) = &opt.sessions_dir else { return };
+    if v.enforced && v.decision == Decision::Deny {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let entries = crate::ownership::record(req);
+        let _ = crate::ownership::append(dir, &req.session_id, &entries);
+    }));
+}
+
 /// Sub-agent report review: `additionalContext` for the parent agent when the
 /// report is flagged or could not be reviewed; nothing otherwise. A panic in
 /// the review counts as a failed review. Never blocks.
@@ -503,7 +527,10 @@ fn claude_inner(
             });
         }
         req.instructions = claude_instructions(opt, &in0.session_id);
-        run_decider(d, opt, &mut req)
+        req.owned = claude_owned(opt, &in0.session_id);
+        let v = run_decider(d, opt, &mut req);
+        record_owned(opt, &req, &v);
+        v
     };
 
     if !v.enforced {
