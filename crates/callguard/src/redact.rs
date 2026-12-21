@@ -46,7 +46,8 @@ static PREFIXED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static ASSIGN: LazyLock<Regex> =
     LazyLock::new(|| re(r#"\b([A-Za-z_][A-Za-z0-9_]*)=(['"]?)([A-Za-z0-9_-]+)"#));
 
-static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)TOKEN|KEY|SECRET|PASS"));
+static SECRET_NAME: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)TOKEN|KEY|SECRET|PASS|PW|CRED|AUTH"));
 
 fn is_hex40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -75,7 +76,9 @@ pub fn redact(text: &str) -> String {
     // A 40-hex value is a token whatever its name (a git sha has no `NAME=`).
     let o = ASSIGN.replace_all(&s, |c: &Captures| {
         let value = &c[3];
-        if is_hex40(value) || (value.len() >= 24 && SECRET_NAME.is_match(&c[1])) {
+        // A named secret is masked from 8 characters: a short test password
+        // (`TPW='Pw-x1234'`) leaked through the earlier 24-character floor.
+        if is_hex40(value) || (value.len() >= 8 && SECRET_NAME.is_match(&c[1])) {
             format!("{}={}{MASK}", &c[1], &c[2])
         } else {
             c[0].to_owned()

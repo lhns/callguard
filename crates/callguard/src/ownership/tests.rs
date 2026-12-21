@@ -99,12 +99,10 @@ fn a_clone_makes_its_directory() {
 fn branch_creation_is_recorded_and_the_rest_is_not() {
     for cmd in [
         "git checkout -b b1",
-        "git checkout -B b1 origin/main",
+        "git checkout -b b1 origin/main",
         "git switch -c b1",
-        "git switch -C b1",
         "git branch b1",
         "git branch b1 origin/main",
-        "git branch --track b1 origin/b1",
     ] {
         assert_eq!(record(&bash(cmd, "/w/p")), [branch("/w/p", "b1")], "{cmd}");
     }
@@ -115,6 +113,13 @@ fn branch_creation_is_recorded_and_the_rest_is_not() {
         "git branch -f b1",
         "git branch --list",
         "git branch --contains b1",
+        // `-B`/`-C` may reset a branch that exists; a shell variable or the
+        // remote branch of the same name is someone's existing work.
+        "git checkout -B b1 origin/main",
+        "git switch -C b1",
+        "git checkout -q -B \"$b\" origin/main",
+        "git checkout -b b1 origin/b1",
+        "git branch --track b1 origin/b1",
         "git checkout b1",
         "git switch b1",
         "git status",
@@ -152,9 +157,9 @@ fn an_existing_branch_or_directory_is_not_a_creation() {
     let root = dir.path().to_string_lossy().replace('\\', "/");
     std::fs::create_dir_all(dir.path().join(".git/refs/heads")).unwrap();
     std::fs::write(dir.path().join(".git/refs/heads/main"), "x\n").unwrap();
-    // `-B main` resets a branch that exists: nothing was created.
+    // `-B` is never a creation, whether the branch exists or not.
     assert_eq!(record(&bash("git checkout -B main", &root)), []);
-    assert_eq!(record(&bash("git checkout -B fresh", &root)).len(), 1);
+    assert_eq!(record(&bash("git checkout -B fresh", &root)), []);
     // A clone into a non-empty directory fails; it makes nothing.
     std::fs::create_dir_all(dir.path().join("taken")).unwrap();
     std::fs::write(dir.path().join("taken/f"), "x").unwrap();
@@ -346,6 +351,17 @@ fn what_the_same_command_made_is_owned_for_the_rest_of_it() {
             a.force_push.waived(),
         ];
         assert!(got[family].is_some(), "{cmd}: {got:?}");
+    }
+    // Resetting someone's branches in a loop and force-pushing them stays flagged.
+    for cmd in [
+        "for b in d1 d2; do git checkout -q -B \"$b\" origin/main; git push -q -f origin \"$b\"; done",
+        "git checkout -B nb origin/main && git push -f origin nb",
+        "git checkout -b nb origin/nb && git push -f origin nb",
+    ] {
+        assert!(
+            an(cmd, "/w/p", &none).force_push.waived().is_none(),
+            "{cmd}"
+        );
     }
     // Before it is made, it is not.
     let a = an(

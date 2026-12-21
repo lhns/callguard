@@ -125,3 +125,14 @@ fn idempotent() {
     let once = redact("password=hunter2hunter2 sk-ant-abcdef12");
     assert_eq!(redact(&once), once);
 }
+
+#[test]
+fn short_named_secrets_are_masked() {
+    assert_eq!(redact("TPW='Pw-x1234'; ls"), "TPW='[REDACTED]'; ls");
+    assert_eq!(redact("DB_CRED=abcdefgh"), "DB_CRED=[REDACTED]");
+    // Short values and other names stay.
+    assert_eq!(
+        redact("KEY=short NAME=abcdefghij"),
+        "KEY=short NAME=abcdefghij"
+    );
+}

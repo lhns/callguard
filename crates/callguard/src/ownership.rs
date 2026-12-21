@@ -163,14 +163,6 @@ fn read_head(p: &Path) -> String {
     s.lines().next().unwrap_or_default().to_owned()
 }
 
-/// Whether the branch `b` exists in the repository at `root`, from files.
-fn branch_exists(root: &str, b: &str) -> bool {
-    let dir = Path::new(root).join(".git");
-    dir.join("refs").join("heads").join(b).is_file()
-        || fs::read_to_string(dir.join("packed-refs"))
-            .is_ok_and(|t| t.lines().any(|l| l.ends_with(&format!(" refs/heads/{b}"))))
-}
-
 /// Whether something is at `p`: a file, or a directory with entries.
 fn occupied(p: &str) -> bool {
     let path = Path::new(p);
@@ -609,12 +601,14 @@ impl Walker<'_> {
 
     fn worktree_add(&mut self, args: &[&str], cwd: Option<&str>) {
         let mut branch: Option<&str> = None;
+        let mut force = false;
         let mut positional: Vec<&str> = Vec::new();
         let mut i = 0;
         while i < args.len() {
             match args[i] {
                 "-b" | "-B" | "--orphan" => {
                     branch = args.get(i + 1).copied();
+                    force = args[i] == "-B";
                     i += 2;
                 }
                 "--reason" => i += 2,
@@ -641,8 +635,9 @@ impl Walker<'_> {
             p,
             repo: repo.clone(),
         });
-        if let Some(b) = branch.filter(|b| !b.starts_with('-')) {
-            self.make_branch(&repo, b);
+        if let Some(b) = branch {
+            let start = positional.get(1).copied();
+            self.create_branch(b, force, start, Some(dir));
         }
     }
 
@@ -723,23 +718,29 @@ impl Walker<'_> {
         }
     }
 
-    fn create_branch(&mut self, b: &str, force: bool, cwd: Option<&str>) {
+    fn create_branch(&mut self, b: &str, force: bool, start: Option<&str>, cwd: Option<&str>) {
         let Some(dir) = cwd else { return };
-        if b.is_empty() || b.starts_with('-') {
+        // A name only the shell knows (`"$b"` in a loop over someone's
+        // branches) proves nothing about what it names.
+        if b.is_empty() || b.starts_with('-') || b.contains(['$', '`', '*', '?', '[', '{', '(']) {
             return;
         }
+        // `-B`/`-C` reset a branch that may exist (here or on the remote):
+        // never a proof of creation. Nor is a branch started from the remote
+        // branch of the same name: that checks out someone's existing work.
+        if force || start.is_some_and(|s| s.rsplit('/').next() == Some(b) && s.contains('/')) {
+            return;
+        }
+        // `-b` of a branch that exists fails in git, so it creates nothing.
         let repo = self.root_of(dir);
-        // `-B` resets a branch that exists: that is not a creation.
-        if force && branch_exists(&repo, b) {
-            return;
-        }
         self.make_branch(&repo, b);
     }
 
     fn checkout(&mut self, args: &[&str], cwd: Option<&str>) {
         if let Some(i) = args.iter().position(|a| *a == "-b" || *a == "-B") {
             if let Some(b) = args.get(i + 1) {
-                self.create_branch(b, args[i] == "-B", cwd);
+                let start = args.get(i + 2).copied().filter(|s| !s.starts_with('-'));
+                self.create_branch(b, args[i] == "-B", start, cwd);
             }
             return;
         }
@@ -753,7 +754,8 @@ impl Walker<'_> {
         if let Some(i) = args.iter().position(|a| *a == "-c" || *a == "-C")
             && let Some(b) = args.get(i + 1)
         {
-            self.create_branch(b, args[i] == "-C", cwd);
+            let start = args.get(i + 2).copied().filter(|s| !s.starts_with('-'));
+            self.create_branch(b, args[i] == "-C", start, cwd);
         }
     }
 
@@ -787,8 +789,9 @@ impl Walker<'_> {
         if args.iter().any(|a| NOT_CREATE.contains(a)) {
             return;
         }
-        if let Some(b) = args.iter().find(|a| !a.starts_with('-')) {
-            self.create_branch(b, false, cwd);
+        let mut names = args.iter().filter(|a| !a.starts_with('-'));
+        if let Some(b) = names.next() {
+            self.create_branch(b, false, names.next().copied(), cwd);
         }
     }
 
