@@ -36,7 +36,7 @@ The first build compiles nah and takes a long time: tens of minutes on a small m
 
 Set `"mode": "shadow"` in the policy to run every layer and only log. A shadowed verdict has `enforced: false`, and the harness behaves as without callguard, while the [decision log](#decision-log) records what callguard would have done. Without `mode`, rules and nah are enforced and only the judge starts in shadow.
 
-To enforce only the rules you trust while everything else stays in shadow, list their ids in the system policy's `enforce`: `"enforce": ["git-force-push", "rm-root", "nah:git-history"]` (builtin ids, default and policy rule ids, permission rules as written, `nah:<guard>`). A listed rule's verdict has `enforced: true` under `"mode": "shadow"` (or `nah.mode: "shadow"`); every other verdict stays shadowed. User and project layers cannot set it, and an id that names no rule is a warning. The hook must be synchronous with `onFailure: "block"` for an enforced verdict to take effect ([ADR 0011](docs/adr/0011-per-rule-enforcement-and-hook-answers.md)).
+To enforce only the rules you trust while everything else stays in shadow, list their ids in the system policy's `enforce`: `"enforce": ["rm-root", "disk-wipe", "nah:secrets-exfil"]` (builtin ids, default and policy rule ids, permission rules as written, `nah:<guard>`). A listed rule's verdict has `enforced: true` under `"mode": "shadow"` (or `nah.mode: "shadow"`); every other verdict stays shadowed. User and project layers cannot set it, and an id that names no rule is a warning. The hook must be synchronous with `onFailure: "block"` for an enforced verdict to take effect ([ADR 0011](docs/adr/0011-per-rule-enforcement-and-hook-answers.md)).
 
 ```json
 {
