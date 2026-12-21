@@ -107,7 +107,12 @@ def main():
                         continue
                     if b.get("type") == "tool_use" and b.get("id") in ids:
                         rec = calls.setdefault(b["id"], ["", "", "", ""])
-                        rec[0], rec[1], rec[2] = d.get("cwd", ""), mode, rel
+                        # The same tool_use can recur in wrapper lines without a cwd
+                        # (e.g. progress entries); keep the first non-empty values.
+                        if d.get("cwd") and not rec[0]:
+                            rec[0], rec[1], rec[2] = d["cwd"], mode, rel
+                        elif not rec[2]:
+                            rec[1], rec[2] = mode, rel
                     elif b.get("type") == "tool_result" and b.get("tool_use_id") in ids:
                         rec = calls.setdefault(b["tool_use_id"], ["", "", "", ""])
                         o = outcome(b.get("content"), b.get("is_error"))
