@@ -8,6 +8,7 @@ mod flags;
 mod hook;
 mod plugin;
 mod policy;
+mod replay;
 mod trust;
 
 use std::io::{self, Write};
@@ -28,6 +29,7 @@ Usage:
   callguard backends init           write a template backends.json (judge keys and endpoints)
   callguard trust [flags]           review and trust a project's allow rules
   callguard eval [flags]            run the labelled eval set
+  callguard replay [flags]          replay logged calls through the deterministic layers
   callguard version
 
 Run \"callguard <command> -h\" for flags.
@@ -159,6 +161,7 @@ fn run(
         "backends" => backends::run(rest, stdout, stderr),
         "trust" => trust::run(rest, stdin, stdout, stderr),
         "eval" => eval::run(rest, stdout, stderr),
+        "replay" => replay::run(rest, stdout, stderr),
         "version" | "--version" => {
             let _ = writeln!(stdout, "callguard {VERSION}");
             0

@@ -3275,3 +3275,24 @@ fn the_backends_file_inside_the_project_is_still_not_read_or_written_freely() {
     )));
     assert_eq!(got.decision, Decision::Deny, "{got:?}");
 }
+
+#[test]
+fn judge_off_ends_the_pipeline_without_a_backend_call() {
+    let mut p = policy::default();
+    p.llm.as_mut().unwrap().mode = policy::MODE_ENFORCE.into();
+    let e = Engine::new(
+        p,
+        Options {
+            // A deny backend would decide the call if it were asked.
+            backend: Some(Arc::from(backend::new_fake(backend::FAKE_DENY).unwrap())),
+            log: LogTarget::Off,
+            judge_off: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let v = e.decide(&bash(
+        "python scripts/report.py --upload https://reports.example.net",
+    ));
+    assert!(v.layer == LAYER_NONE && !v.enforced, "{v:?}");
+}

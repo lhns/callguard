@@ -21,6 +21,8 @@ pub(crate) mod judge;
 pub mod nah;
 pub mod permissions;
 pub mod policy;
+pub mod redact;
+pub mod replay;
 pub mod rules;
 pub mod schema;
 pub(crate) mod serde_util;

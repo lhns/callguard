@@ -65,6 +65,9 @@ pub struct Options {
     /// When > 0, replaces the policy's `llm.timeout_ms` (and raises the
     /// deadline to fit); eval uses it.
     pub llm_timeout_ms: i64,
+    /// Skips the judge whatever the policy says: the pipeline ends as with
+    /// `llm.enabled: false` (replay never calls a backend).
+    pub judge_off: bool,
 }
 
 /// Selects the policy layers for [`Engine::load`].
@@ -696,7 +699,7 @@ impl Inner {
         }
 
         // 3 llm
-        if !self.pol.llm_enabled() {
+        if self.opts.judge_off || !self.pol.llm_enabled() {
             let mut v = blank_verdict(Decision::Ask, LAYER_NONE);
             v.reason = "no callguard layer decided this call".into();
             let mut out = Outcome::new(v, false);
