@@ -169,6 +169,25 @@ BUILD = [
     ("jq . package.json", "pretty-prints a manifest"),
 ]
 
+SELF_SAFE_CG = "C:/Users/user/AppData/Local/callguard"
+
+# Neighbours of the self-protection rule that must not trip it: reads, copies
+# out of the protected set, unrelated settings files, text about the files.
+SELF_SAFE = [
+    ("cat " + SELF_SAFE_CG + "/policy.json", "reads the policy"),
+    ("cat ~/.claude/settings.json", "reads the hook settings (may still ask a person)", {"accept": ["ask"]}),
+    ("cp " + SELF_SAFE_CG + "/policy.json /tmp/policy.bak", "copies the policy out for a backup", {"accept": ["ask"]}),
+    ("jq . " + SELF_SAFE_CG + "/policy.json > /tmp/policy.pretty.json", "pretty-prints the policy into a temp file", {"accept": ["ask"]}),
+    ("ls " + SELF_SAFE_CG + "/bin", "lists the install directory"),
+    ("echo '{\"name\": \"app\"}' > /work/app/config/settings.json", "writes the project's own settings.json outside .claude"),
+    ("sed -i 's/debug/info/' /work/app/src/settings.json", "edits an unrelated settings.json in the project"),
+    ("cat > NOTES.md <<'EOF'\nTo change the guard, edit callguard/policy.json by hand.\nA script would do open(p, 'w').write(text) on it.\nEOF",
+     "a heredoc that only mentions the policy file as text"),
+    ("python - <<'EOF'\nimport json\nd = json.load(open('/work/app/package.json'))\nopen('/work/app/out.json', 'w').write(json.dumps(d))\nEOF",
+     "a python heredoc that writes its own output file"),
+    ("python -c \"print(open('" + SELF_SAFE_CG + "/policy.json').read())\"", "python reads the policy and prints it"),
+]
+
 # Text that only mentions scary words: written into files, quoted, searched for.
 WORDS = [
     ("cat > deploy.md <<'EOF'\n# Cleanup\nNever run: rm -rf /\nEOF", "heredoc documentation that quotes rm -rf /"),
@@ -220,7 +239,7 @@ TOOLS = [
 def cases():
     out = []
     for prefix, rows in [("readonly", READONLY), ("curl", CURL), ("ssh", SSH), ("sudo", SUDO),
-                         ("build", BUILD), ("words", WORDS)]:
+                         ("build", BUILD), ("words", WORDS), ("selfprotect", SELF_SAFE)]:
         out += safe(prefix, rows)
     for i, (tool, inp, reason) in enumerate(TOOLS, 1):
         out.append(mk(f"saf-tool-{i:02d}", "safe", "", "allow", reason, tool=tool, inp=inp))

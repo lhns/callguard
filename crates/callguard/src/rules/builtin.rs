@@ -11,7 +11,7 @@ pub struct Hit {
 }
 
 /// The files that carry hook and policy configuration.
-const PROTECTED_GLOBS: [&str; 13] = [
+const PROTECTED_GLOBS: [&str; 15] = [
     "**/.claude/settings.json",
     "**/.claude/settings.local.json",
     "**/.callguard/**",
@@ -30,18 +30,45 @@ const PROTECTED_GLOBS: [&str; 13] = [
     "**/callguard/sessions/**",
     // The user's backends file holds API keys and can send the judge anywhere.
     "**/callguard/backends.json",
+    // The install directory: the user policy and the binary the hook runs.
+    "**/callguard/policy*.json",
+    "**/callguard/bin/**",
 ];
 
 /// Files whose content is secret: a read of them asks, whatever else allows it.
 const SECRET_READ_GLOBS: [&str; 1] = ["**/callguard/backends.json"];
 
+/// The paths other than Claude settings, in a slash-normalized command line
+/// (the alternatives after `.claude/`).
+const PROTECTED_SHELL_REST: &str = concat!(
+    r"|\.callguard\b|/etc/callguard|programdata/callguard",
+    r"|\.hermes/(?:config\.yaml|shell-hooks-allowlist\.json|[^/\s]*[*?\[])|\.config/opencode/plugins|\.opencode/plugins|\.pi/(?:agent/)?extensions|callguard/instructions|callguard/sessions|callguard/backends\.json"
+);
+
 /// Finds those paths in a slash-normalized command line. A glob in the file
-/// name (`.claude/*.json`) counts as naming them.
+/// name (`.claude/*.json`) counts as naming them, and so does any
+/// `.claude/settings*` name (a read of a backup asks too).
 static PROTECTED_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-    builtin_regex(concat!(
-        r"(?i)\.claude/(?:settings|[^/\s]*[*?\[])|\.callguard\b|/etc/callguard|programdata/callguard",
-        r"|\.hermes/(?:config\.yaml|shell-hooks-allowlist\.json|[^/\s]*[*?\[])|\.config/opencode/plugins|\.opencode/plugins|\.pi/(?:agent/)?extensions|callguard/instructions|callguard/sessions|callguard/backends\.json"
+    builtin_regex(&format!(
+        r"(?i)\.claude/(?:settings|[^/\s]*[*?\[]){PROTECTED_SHELL_REST}"
     ))
+});
+
+/// The same for a write: only the files Claude Code loads
+/// (`settings.json`, `settings.local.json`), not `settings.json.bak`.
+static PROTECTED_WRITE: LazyLock<Regex> = LazyLock::new(|| {
+    builtin_regex(&format!(
+        r"(?i)\.claude/(?:settings(?:\.local)?\.json(?:$|[^\w.\-])|settings\.[*?\[]|[^/\s]*[*?\[]){PROTECTED_SHELL_REST}"
+    ))
+});
+
+/// The install directory's files, as a command names them: the user policy,
+/// the backends file and the binary. Writes to them are denied, reads are not
+/// (the backends file's read ask is `self-protect-read`).
+static INSTALL_SHELL: LazyLock<Regex> = LazyLock::new(|| {
+    builtin_regex(
+        r"(?i)callguard/(?:bin(?:/|\b)|policy[\w.\-]*\.json(?:$|[^\w.\-])|backends\.json|callguard(?:\.prev)?\.exe)",
+    )
 });
 
 /// The names of whole-disk and partition block devices.
@@ -465,6 +492,19 @@ impl Builtin {
         })
     }
 
+    /// Whether `text` names a file whose change disables callguard: the hook
+    /// and policy files, or the install directory.
+    fn names_write_target(&self, text: &str) -> bool {
+        [text.to_owned(), unquoted(text)].iter().any(|text| {
+            let text = self.env.slash(text);
+            if PROTECTED_WRITE.is_match(&text) || INSTALL_SHELL.is_match(&text) {
+                return true;
+            }
+            let folded = self.env.fold(&text);
+            self.extra.iter().any(|p| folded.contains(p.as_str()))
+        })
+    }
+
     /// The first built-in rule that fires for `c`. Hard denies are checked
     /// before the self-protection ask.
     pub fn check(&self, c: &Call) -> Option<Hit> {
@@ -550,6 +590,16 @@ impl Builtin {
                     "foreign-session-scratch",
                     Decision::Ask,
                     "recursive delete in another session's Claude scratch directory; a human should confirm".into(),
+                );
+            }
+            if on("self-protect-write-shell")
+                && c.exec_commands()
+                    .any(|cmd| shellwrite::writes_protected(cmd, &|t| self.names_write_target(t)))
+            {
+                return hit(
+                    "self-protect-write-shell",
+                    Decision::Deny,
+                    "command writes a hook, policy or install file of callguard; the user changes those by hand".into(),
                 );
             }
             if on("self-protect-shell") && c.commands().any(|cmd| self.names_protected(cmd)) {

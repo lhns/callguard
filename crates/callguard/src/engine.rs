@@ -25,8 +25,8 @@ use crate::permissions::Permissions;
 use crate::policy::{self, Policy, UserConfig, quote_string};
 use crate::rules::{self, Builtin, Call, CallInput, Env, Set};
 use crate::schema::{
-    Decision, Facts, LAYER_BUILTIN, LAYER_LLM, LAYER_NAH, LAYER_NONE, LAYER_RULES, REQUEST_SCHEMA,
-    Request, VERDICT_SCHEMA, Verdict,
+    Decision, Facts, LAYER_BUILTIN, LAYER_FALLBACK, LAYER_LLM, LAYER_NAH, LAYER_NONE, LAYER_RULES,
+    REQUEST_SCHEMA, Request, VERDICT_SCHEMA, Verdict,
 };
 use crate::transcript::{self, Message as TMessage};
 
@@ -139,6 +139,9 @@ struct Outcome {
     /// Shadow-mode layers that did not end the pipeline.
     shadow: Vec<ShadowVerdict>,
     warnings: Vec<String>,
+    /// A shadowed layer failed, so the call went through unanalysed: with
+    /// `on_no_verdict: ask` a verdict from layer none becomes an ask.
+    analysis_gap: bool,
 }
 
 impl Outcome {
@@ -151,6 +154,7 @@ impl Outcome {
             escalated: false,
             shadow: Vec::new(),
             warnings: Vec::new(),
+            analysis_gap: false,
         }
     }
 
@@ -470,6 +474,23 @@ impl Inner {
             .chain(&out.warnings)
             .cloned()
             .collect();
+        // No deterministic verdict because an analysis failed (nah, the
+        // deadline): the owner may want a human to see it (ADR 0011). Read
+        // tools stay as they are.
+        if !v.enforced
+            && self.pol.on_no_verdict == "ask"
+            && (v.layer == LAYER_FALLBACK || (v.layer == LAYER_NONE && out.analysis_gap))
+            && rules::kind_of(&req.tool.name) != rules::KIND_READ
+        {
+            v.enforced = true;
+            if v.layer == LAYER_NONE {
+                v.decision = Decision::Ask;
+                v.reason = format!(
+                    "callguard could not analyse this call ({}); a human should confirm",
+                    v.reason.trim_end_matches('.')
+                );
+            }
+        }
         if v.enforced
             && v.decision == Decision::Ask
             && req.unattended
@@ -608,6 +629,7 @@ impl Inner {
         // Why nah gave no answer, when the layer is enforced: nah is required,
         // so the call may be refused or asked about but never allowed.
         let mut nah_failure: Option<String> = None;
+        let mut nah_gap = false;
         let nah = self.pol.nah.clone().unwrap_or_default();
         if nah.is_enabled() {
             let shadowed = nah.mode == policy::MODE_SHADOW;
@@ -638,6 +660,7 @@ impl Inner {
                     warns.push(format!("nah skipped: {e}"));
                     nah_res = Some(no_parse(&e.to_string()));
                     if shadowed {
+                        nah_gap = true;
                         // What enforcing would have done, so a shadow rollout
                         // can count nah failures.
                         let would = fallback_verdict(Some(req), &e.to_string());
@@ -793,6 +816,7 @@ impl Inner {
             let mut v = blank_verdict(Decision::Ask, LAYER_NONE);
             v.reason = "no callguard layer decided this call".into();
             let mut out = Outcome::new(v, false);
+            out.analysis_gap = nah_gap;
             out.warnings = warns;
             out.shadow = shadow;
             return out;
@@ -810,6 +834,7 @@ impl Inner {
             v.reason =
                 "llm.when is unattended and a person is present, so the judge was skipped".into();
             let mut out = Outcome::new(v, false);
+            out.analysis_gap = nah_gap;
             out.warnings = warns;
             out.shadow = shadow;
             return out;

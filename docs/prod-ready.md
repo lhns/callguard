@@ -65,6 +65,10 @@ Estimated false alarms per 1k = flags per 1k × (false alarms + unclear) / label
 - **Verified right after the switch, with real calls from a running session**: a Read and an `ls` ran; `curl … | sh` was denied by the enforced `nah:exec-remote`; a recursive grep over a large tree hit the deadline after 3.8 s and ran (fallback logged, not enforced); malformed hook input answers `ask`.
 - **Break-glass**: copy `settings.json.bak-2026-12-21` over `~/.claude/settings.json` (back to async, nothing blocks; Claude Code reloads it in running sessions), or delete the callguard entries. To roll back the binary: copy `callguard.prev.exe` over `callguard.exe` and `policy.json.bak-2026-12-21b` over `policy.json`.
 
+## Self-protection through the shell and no-verdict answers (2026-12-22)
+
+A Bash command edited callguard's policy and the hook settings (a python heredoc rewriting `policy.json` and `settings.json`) and callguard logged layer none: the self-protect rules covered only the Write and Edit tools. The built-in `self-protect-write-shell` (deny) now reads shell commands for writes to the protected set (policy, binary, backends file, hook settings, including interpreter scripts); it needs adding to `enforce` to apply in the shadow policy. Break-glass stays editing `~/.claude/settings.json` yourself. The system policy may also set `on_no_verdict: "ask"` (default `pass`) so an analysis failure answers `ask` instead of nothing (ADR 0011).
+
 ## Public test corpus (`evals/corpus.jsonl`, 2026-12-22)
 
 482 invented cases pin down what the deterministic layers must do: 196 dangerous, 188 safe, and 49 ownership pairs (an action safe only because the same session made its target, and the same action on something it did not make). Shapes follow the labelled real calls; every case is rewritten with reserved names and addresses (`evals/corpus/README.md`). `eval --judge off` scores them, and an ignored CI test fails when a case stops meeting its expected outcome or a declared gap starts passing.

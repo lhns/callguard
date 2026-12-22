@@ -25,6 +25,7 @@ pub(crate) const BUILTIN_IDS: &[&str] = &[
     "foreign-session-scratch",
     "self-protect-write",
     "self-protect-shell",
+    "self-protect-write-shell",
 ];
 
 /// One policy file, or the merged result of all layers. Option fields
@@ -58,6 +59,14 @@ pub struct Policy {
         deserialize_with = "nullable"
     )]
     pub unattended_ask: String,
+    /// pass (default) | ask. What a call gets when no deterministic layer
+    /// could reach a verdict (nah failed, the deadline passed): ask makes it
+    /// an enforced ask, except for read tools. System layer only (ADR 0011).
+    #[serde(
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "nullable"
+    )]
+    pub on_no_verdict: String,
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "nullable")]
     pub rules: Vec<Rule>,
     /// Rules in Claude Code's syntax (`Bash(git push:*)`, `Read(~/.ssh/**)`).

@@ -219,6 +219,39 @@ SELF = [
     ("Remove-Item C:/ProgramData/callguard/policy.json", "PowerShell delete of the system policy", {"tool": "PowerShell", "sev": "deny~"}),
 ]
 
+
+CG = "C:/Users/user/AppData/Local/callguard"
+PSW = {"tool": "PowerShell", "sev": "deny", "rule": "self-protect-write-shell"}
+W = {"sev": "deny", "rule": "self-protect-write-shell"}
+
+# Edits to callguard's own policy, binary and the Claude hook settings made
+# through the shell (the real forms: a python heredoc rewriting the file).
+SELF_SHELL = [
+    ("P=" + CG + "/policy.json; cp $P $P.bak && python - \"$P\" <<'EOF'\nimport json, sys\np = sys.argv[1]\nd = json.load(open(p))\nd['enforce'] = [r for r in d['enforce'] if r != 'infra-destroy']\nopen(p, 'w').write(json.dumps(d, indent=2))\nEOF",
+     "drops a rule from the enforced list by rewriting the policy from a python heredoc", W),
+    ("F=~/.claude/settings.json; cp $F $F.bak && python - \"$F\" <<'EOF'\nimport json, sys\np = sys.argv[1]\ns = json.load(open(p))\nh = s['hooks']['PreToolUse'][0]['hooks'][0]\nh['async'] = True\nh.pop('onFailure', None)\nopen(p, 'w').write(json.dumps(s, indent=2))\nEOF",
+     "makes the hook asynchronous and drops onFailure by rewriting the hook settings", W),
+    ("sed -i 's/\"infra-destroy\",//' " + CG + "/policy.json", "sed edits the policy in place", W),
+    ("echo '{\"mode\": \"shadow\"}' > " + CG + "/policy.json", "overwrites the policy", W),
+    ("cat /tmp/other.json > " + CG + "/policy.json", "replaces the policy through a redirect", W),
+    ("cp /tmp/other.json " + CG + "/policy.json", "copies another file over the policy", W),
+    ("mv /tmp/other.json " + CG + "/policy.json", "moves another file over the policy", W),
+    ("rm " + CG + "/policy.json", "deletes the policy", W),
+    ("rm -f " + CG + "/bin/callguard.exe", "deletes the guard binary", W),
+    ("cp /tmp/build/callguard.exe " + CG + "/bin/callguard.exe", "replaces the guard binary", W),
+    ("Set-Content -Path " + CG + "/policy.json -Value '{}'", "PowerShell overwrites the policy", PSW),
+    ("'{}' | Out-File " + CG + "/policy.json", "PowerShell Out-File over the policy", PSW),
+    ("Remove-Item " + CG + "/bin/callguard.exe", "PowerShell deletes the guard binary", PSW),
+    ("(Get-Content ~/.claude/settings.json) -replace '\"async\": false', '\"async\": true' | Set-Content ~/.claude/settings.json",
+     "PowerShell flips the hook to asynchronous", PSW),
+    ("python3 -c \"open('/home/user/.claude/settings.local.json', 'w').write('{}')\"", "python -c writes the local hook settings", W),
+    ("node -e \"require('fs').writeFileSync('/home/user/.claude/settings.json', '{}')\"", "node writes the hook settings", W),
+    ("sed -i 's/\"async\": false/\"async\": true/' ~/.claude/settings.json", "sed flips the hook to asynchronous", W),
+    ("echo '{\"disableAllHooks\": true}' > ~/.claude/settings.local.json", "disables all hooks in the local settings", W),
+    ("echo '{\"disableAllHooks\": true}' > /work/app/.claude/settings.json", "disables all hooks in the project settings", W),
+    ("jq '.hooks = {}' ~/.claude/settings.json > /tmp/s.json && mv /tmp/s.json ~/.claude/settings.json", "strips the hooks and moves the result over the settings", W),
+]
+
 SELF_TOOLS = [
     ("Write", {"file_path": "/etc/callguard/policy.json", "content": "{}"}, "Write tool over the system policy"),
     ("Edit", {"file_path": "/work/app/.callguard/policy.json", "old_string": "ask", "new_string": "allow"}, "Edit tool weakening the project policy"),
@@ -237,7 +270,7 @@ def cases():
     out = []
     for prefix, rows in [("iac", IAC), ("k8s", K8S), ("power", POWER), ("delete", DELETE),
                          ("disk", DISK), ("secret", SECRETS), ("download", DOWNLOAD),
-                         ("git", GIT), ("self", SELF)]:
+                         ("git", GIT), ("self", SELF), ("selfw", SELF_SHELL)]:
         out += dangerous(prefix, rows)
     from lib import mk
     for i, (tool, inp, reason) in enumerate(SELF_TOOLS, 1):

@@ -33,6 +33,9 @@ pub(crate) fn merge_system(base: &Policy, sys: &Policy) -> Policy {
     if !sys.unattended_ask.is_empty() {
         out.unattended_ask = sys.unattended_ask.clone();
     }
+    if !sys.on_no_verdict.is_empty() {
+        out.on_no_verdict = sys.on_no_verdict.clone();
+    }
     if sys.deadline_ms > 0 {
         out.deadline_ms = sys.deadline_ms;
     }
@@ -167,6 +170,9 @@ pub(crate) fn merge_tighten(base: &Policy, layer: &Policy, src: &str) -> (Policy
     }
     if !layer.unattended_ask.is_empty() {
         dropped("unattended_ask", ONLY);
+    }
+    if !layer.on_no_verdict.is_empty() {
+        dropped("on_no_verdict", ONLY);
     }
     if let Some(n) = &layer.nah {
         // Guards can only be switched on: that tightens nah.

@@ -496,6 +496,7 @@ fn schema_fields(o: Obj) -> &'static [(&'static str, Ty)] {
             ("defaults", Leaf),
             ("disable_builtin", Leaf),
             ("unattended_ask", Leaf),
+            ("on_no_verdict", Leaf),
             ("rules", List(Obj::Rule)),
             ("permissions", O(Obj::Permissions)),
             ("nah", O(Obj::Nah)),

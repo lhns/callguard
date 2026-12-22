@@ -65,6 +65,12 @@ pub fn validate(p: &Policy, merged: bool) -> Vec<String> {
             quote_string(&p.unattended_ask)
         ));
     }
+    if !one_of(&p.on_no_verdict, &["pass", "ask"]) {
+        out.push(format!(
+            "on_no_verdict {} must be pass or ask",
+            quote_string(&p.on_no_verdict)
+        ));
+    }
     if p.deadline_ms < 0 {
         out.push("deadline_ms must not be negative".into());
     }

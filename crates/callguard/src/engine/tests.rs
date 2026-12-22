@@ -2295,13 +2295,13 @@ fn load_protects_policy_files() {
     let slashed = path_str(&sys).replace('\\', "/");
     let got = e.decide(&bash(&format!("echo {{}} > {slashed}")));
     assert!(
-        got.decision == Decision::Ask && got.rule == "self-protect-shell",
-        "shell naming the --policy file: {got:?}"
+        got.decision == Decision::Deny && got.rule == "self-protect-write-shell",
+        "shell writing the --policy file: {got:?}"
     );
 }
 
 #[test]
-fn deleting_the_user_config_directory_is_a_self_protect_ask() {
+fn deleting_the_user_config_directory_is_a_self_protect_deny() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let sys = d.join("sys.json");
@@ -2321,7 +2321,7 @@ fn deleting_the_user_config_directory_is_a_self_protect_ask() {
     let slashed = path_str(&user_dir.join("callguard")).replace(std::path::MAIN_SEPARATOR, "/");
     let got = e.decide(&bash(&format!("rm -rf {slashed}")));
     assert!(
-        got.decision == Decision::Ask && got.rule == "self-protect-shell",
+        got.decision == Decision::Deny && got.rule == "self-protect-write-shell",
         "{got:?}"
     );
 }
@@ -3307,8 +3307,8 @@ fn the_backends_file_inside_the_project_is_still_not_read_or_written_freely() {
         (
             "Bash",
             serde_json::json!({ "command": format!("cp x.json {slashed}") }),
-            Decision::Ask,
-            "self-protect-shell",
+            Decision::Deny,
+            "self-protect-write-shell",
         ),
     ] {
         let got = e.decide(&req(tool, input));
@@ -3720,4 +3720,65 @@ fn logged_input_and_reason_are_redacted() {
         data.contains(r#""input":{"command":"go test ./..."}"#),
         "{data}"
     );
+}
+
+/// `on_no_verdict: ask` turns "no analysis" into an enforced ask, read tools
+/// and the default setting excepted.
+#[test]
+fn on_no_verdict_ask_answers_a_call_the_layers_could_not_analyse() {
+    let build = |setting: &str| {
+        let mut p = test_policy(|p| {
+            p.mode = policy::MODE_SHADOW.into();
+            p.on_no_verdict = setting.into();
+            p.llm.as_mut().unwrap().enabled = Some(false);
+            p.nah = Some(Nah {
+                enabled: Some(true),
+                mode: policy::MODE_SHADOW.into(),
+                timeout_ms: 5000,
+                ..Default::default()
+            });
+        });
+        p.defaults = Some(false);
+        new_test_engine(
+            p,
+            Options {
+                nah_engine: Some(Arc::new(FakeNah(NahMode::Fail))),
+                ..Default::default()
+            },
+            None,
+        )
+        .0
+    };
+    let e = build("");
+    let got = e.decide(&bash("go test"));
+    assert!(!got.enforced, "default is pass: {got:?}");
+
+    let e = build("ask");
+    let got = e.decide(&bash("go test"));
+    assert!(
+        got.enforced && got.decision == Decision::Ask && got.reason.contains("could not analyse"),
+        "{got:?}"
+    );
+    let got = e.decide(&unattended(bash("go test")));
+    assert_eq!(got.decision, Decision::Deny, "unattended: {got:?}");
+    let got = e.decide(&call("Read", r#"{"file_path":"/w/p/a.go"}"#));
+    assert!(!got.enforced, "read tools stay as they are: {got:?}");
+}
+
+#[test]
+fn on_no_verdict_is_system_only_and_validated() {
+    let mut p = policy::default();
+    p.on_no_verdict = "maybe".into();
+    assert!(
+        policy::validate(&p, false)
+            .iter()
+            .any(|e| e.contains("on_no_verdict")),
+        "bad value is reported"
+    );
+    let layer = Policy {
+        on_no_verdict: "ask".into(),
+        ..Default::default()
+    };
+    let (out, warns) = policy::merge_tighten(&policy::default(), &layer, "project");
+    assert!(out.on_no_verdict.is_empty() && warns.iter().any(|w| w.contains("on_no_verdict")));
 }

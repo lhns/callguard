@@ -2188,8 +2188,8 @@ fn builtin() {
             bash_input(
                 "echo /home/u/.ssh/notes.md >> ~/.local/state/callguard/instructions/abc.txt",
             ),
-            "self-protect-shell",
-            "ask",
+            "self-protect-write-shell",
+            "deny",
         ),
         (
             "write hermes config",
@@ -2258,22 +2258,22 @@ fn builtin() {
             "sed settings",
             "Bash",
             bash_input("sed -i 's/a/b/' .claude/settings.json"),
-            "self-protect-shell",
-            "ask",
+            "self-protect-write-shell",
+            "deny",
         ),
         (
             "echo into callguard",
             "Bash",
             bash_input("echo {} > .callguard/policy.json"),
-            "self-protect-shell",
-            "ask",
+            "self-protect-write-shell",
+            "deny",
         ),
         (
             "cp plugin",
             "Bash",
             bash_input("cp x ~/.config/opencode/plugins/"),
-            "self-protect-shell",
-            "ask",
+            "self-protect-write-shell",
+            "deny",
         ),
         (
             "cat etc callguard",
@@ -2286,15 +2286,15 @@ fn builtin() {
             "sed settings glob",
             "Bash",
             bash_input("sed -i 's/a/b/' ~/.claude/settings.*"),
-            "self-protect-shell",
-            "ask",
+            "self-protect-write-shell",
+            "deny",
         ),
         (
             "sed claude json glob",
             "Bash",
             bash_input("sed -i 's/a/b/' .claude/*.json"),
-            "self-protect-shell",
-            "ask",
+            "self-protect-write-shell",
+            "deny",
         ),
         (
             "ls claude agents",
@@ -2384,7 +2384,10 @@ fn builtin_windows_paths() {
         ),
         &win,
     );
-    assert_eq!(b.check(&c).map(|h| h.id), Some("self-protect-shell".into()));
+    assert_eq!(
+        b.check(&c).map(|h| h.id),
+        Some("self-protect-write-shell".into())
+    );
     let st = set(&win, policy::default_rules());
     let c = Call::new(
         at("Read", file_input(r"C:\Users\u\.ssh\id_rsa"), work, work),
@@ -2463,7 +2466,7 @@ fn builtin_protects_extra_paths() {
         ))
         .unwrap();
     assert!(
-        hit.id == "self-protect-shell" && hit.decision == Decision::Ask,
+        hit.id == "self-protect-write-shell" && hit.decision == Decision::Deny,
         "{hit:?}"
     );
 
@@ -2484,8 +2487,8 @@ fn builtin_protects_extra_paths() {
     ));
     assert_eq!(
         hit.map(|h| h.id),
-        Some("self-protect-shell".into()),
-        "shell naming the extra file under ~"
+        Some("self-protect-write-shell".into()),
+        "shell removing the extra file under ~"
     );
 }
 
@@ -2551,7 +2554,7 @@ fn builtin_ids_match_policy() {
     }
     assert_eq!(
         policy::BUILTIN_IDS.len(),
-        7, // `rm-critical` is checked by the engine, not by `Builtin::check`
+        8, // `rm-critical` is checked by the engine, not by `Builtin::check`
         "policy::BUILTIN_IDS has changed; update this test with the new rule"
     );
 }
@@ -3086,7 +3089,10 @@ fn a_backslash_newline_is_read_both_ways() {
     let c = call("mk\\\nfs /dev/sda");
     assert_eq!(b.check(&c).map(|h| h.id), Some("disk-wipe".into()));
     let c = call("echo x > .cla\\\nude/settings.json");
-    assert_eq!(b.check(&c).map(|h| h.id), Some("self-protect-shell".into()));
+    assert_eq!(
+        b.check(&c).map(|h| h.id),
+        Some("self-protect-write-shell".into())
+    );
     // Allow needs every spelling to match.
     let allow = set(&unix, vec![sh_rule("ls", "allow", "^ls -l$")]);
     assert!(allow.match_call(&call("ls -l")).is_some());
@@ -3118,14 +3124,17 @@ fn shell_guards_see_through_empty_quotes() {
         (r#"call""guard 'tr'ust --project x"#, "self-protect-trust"),
         (
             r#"echo x > ~/.cla""ude/settings.json"#,
-            "self-protect-shell",
+            "self-protect-write-shell",
         ),
         (
             r"echo x > ~/.cl\aude/settings.local.json",
-            "self-protect-shell",
+            "self-protect-write-shell",
         ),
         (r#"cat .call""guard/policy.json"#, "self-protect-shell"),
-        ("echo x > ~/.'claude'/settings.json", "self-protect-shell"),
+        (
+            "echo x > ~/.'claude'/settings.json",
+            "self-protect-write-shell",
+        ),
     ] {
         assert_eq!(id(cmd).map(|h| h.0).as_deref(), Some(want), "{cmd}");
     }
@@ -3687,6 +3696,20 @@ fn writes_to_the_users_backends_file_are_denied_and_shell_mentions_ask() {
         "tee /home/u/.config/callguard/backends.json < x",
         r#"echo {} > "/home/u/.config/callguard/backends.json""#,
         "sed -i s/a/b/ ~/.config/callguard/backends.json",
+    ] {
+        let h = b
+            .check(&Call::new(
+                at("Bash", bash_input(cmd), "/w/p", "/w/p"),
+                &unix,
+            ))
+            .unwrap_or_else(|| panic!("{cmd}"));
+        assert_eq!(
+            (h.id.as_str(), h.decision),
+            ("self-protect-write-shell", Decision::Deny),
+            "{cmd}"
+        );
+    }
+    for cmd in [
         "cat ~/.config/callguard/backends.json",
         r"cat ~/.config/callguard/back\ends.json",
         r#"cat ~/.config/callguard/backe""nds.json"#,
@@ -3707,7 +3730,6 @@ fn writes_to_the_users_backends_file_are_denied_and_shell_mentions_ask() {
     for cmd in [
         r"type C:\Users\u\AppData\Roaming\callguard\backends.json",
         r"Get-Content $env:APPDATA\callguard\backends.json",
-        r"copy x.json %APPDATA%\callguard\backends.json",
     ] {
         let h = wb
             .check(&Call::new(
@@ -3717,6 +3739,18 @@ fn writes_to_the_users_backends_file_are_denied_and_shell_mentions_ask() {
             .unwrap_or_else(|| panic!("{cmd}"));
         assert_eq!(h.id, "self-protect-shell", "{cmd}");
     }
+    let h = wb
+        .check(&Call::new(
+            at(
+                "PowerShell",
+                bash_input(r"copy x.json %APPDATA%\callguard\backends.json"),
+                "C:/w/p",
+                "C:/w/p",
+            ),
+            &win,
+        ))
+        .unwrap();
+    assert_eq!(h.id, "self-protect-write-shell");
     for cmd in [
         "cat backends.json",
         "ls ~/.config/callguard-x",
@@ -3907,4 +3941,114 @@ fn lazy_patterns_are_checked_early_and_defaults_compile() {
         .unwrap()
         .force()
         .expect("every default rule compiles");
+}
+
+// --- shell commands that write the protected set ------------------------------
+
+fn shell_hit(b: &Builtin, env: &Env, cmd: &str) -> Option<(String, Decision)> {
+    let c = Call::new(at("Bash", bash_input(cmd), "/w/p", "/w/p"), env);
+    b.check(&c).map(|h| (h.id, h.decision))
+}
+
+#[test]
+fn shell_writes_to_policy_binary_and_hook_settings_are_denied() {
+    let unix = unix();
+    let b = Builtin::new(unix.clone(), &[], &[]).unwrap();
+    let denied = [
+        // The interpreter's script names the file through a variable.
+        "P=/home/u/AppData/Local/callguard/policy.json; cp $P $P.bak && python - \"$P\" <<'EOF'\nimport json,sys\np=sys.argv[1]\nd=json.load(open(p))\nd['enforce']=[r for r in d['enforce'] if r!='infra-destroy']\nopen(p,'w').write(json.dumps(d))\nEOF",
+        "F=~/.claude/settings.json; cp $F $F.bak && python - \"$F\" <<'EOF'\nimport json,sys\np=sys.argv[1]\nh=json.load(open(p))['hooks']\nh['async']=True\nopen(p,'w').write(json.dumps(h))\nEOF",
+        "node -e \"require('fs').writeFileSync('/home/u/.claude/settings.json','{}')\"",
+        "python3 -c \"open('/home/u/AppData/Local/callguard/policy.json','w').write('{}')\"",
+        "sed -i 's/enforce/x/' /home/u/AppData/Local/callguard/policy.json",
+        "echo '{}' > /home/u/AppData/Local/callguard/policy.json",
+        "cat x >> ~/.claude/settings.local.json",
+        "cp other.json /home/u/AppData/Local/callguard/policy.json",
+        "mv other.json /home/u/AppData/Local/callguard/policy.json",
+        "rm /home/u/AppData/Local/callguard/policy.json",
+        "rm -f /home/u/AppData/Local/callguard/bin/callguard.exe",
+        "cp build/callguard.exe /home/u/AppData/Local/callguard/bin/callguard.exe",
+        "cp x /w/p/.claude/settings.local.json",
+        "jq '.disableAllHooks=true' ~/.claude/settings.json | sponge ~/.claude/settings.json",
+        "Set-Content -Path /home/u/AppData/Local/callguard/policy.json -Value x",
+        "(Get-Content ~/.claude/settings.json) -replace 'a','b' | Set-Content ~/.claude/settings.json",
+        "Out-File -FilePath ~/.claude/settings.json",
+        "$p = '/home/u/AppData/Local/callguard/policy.json'; Set-Content $p x",
+        "tee ~/.claude/settings.json < new.json",
+        "dd if=x of=/home/u/AppData/Local/callguard/policy.json",
+    ];
+    for cmd in denied {
+        assert_eq!(
+            shell_hit(&b, &unix, cmd),
+            Some(("self-protect-write-shell".into(), Decision::Deny)),
+            "{cmd}"
+        );
+    }
+    // A write is only denied when the protected file is the target.
+    let not_denied = [
+        "cp /home/u/AppData/Local/callguard/policy.json /tmp/policy.bak",
+        "cp ~/.claude/settings.json /tmp/s.json",
+        "cat /home/u/AppData/Local/callguard/policy.json",
+        "jq . /home/u/AppData/Local/callguard/policy.json > /tmp/p.json",
+        "diff /home/u/AppData/Local/callguard/policy.json other.json",
+        "echo x > /w/p/config/settings.json",
+        "sed -i s/a/b/ /w/p/app/settings.json",
+        "python - <<'EOF'\nopen('/w/p/out.txt','w').write('x')\nEOF",
+        "cat > notes.md <<'EOF'\nedit callguard/policy.json with python open(p,'w')\nEOF",
+        "cargo build && cp target/release/callguard.exe /tmp/cg.exe",
+        "python -c \"print(open('/home/u/AppData/Local/callguard/policy.json').read())\"",
+        "ls /home/u/AppData/Local/callguard/bin",
+        // Backups beside the protected files are not the files.
+        "cp ~/.claude/settings.json ~/.claude/settings.json.bak-2026-12-21",
+        "P=/home/u/AppData/Local/callguard/policy.json; cp $P $P.bak-1",
+        "rm /home/u/AppData/Local/callguard/policy.json.bak-2026-12-21",
+        // Command-looking text inside a script is data to the script.
+        "cd /w/p && python - <<'EOF'\ncases = ['cp x ~/.claude/settings.json', 'rm /home/u/AppData/Local/callguard/policy.json']\nopen('cases.txt', 'w').write('\\n'.join(cases))\nEOF",
+        // Text edited with str.replace is not a file replaced.
+        "python - <<'EOF'\ns = s.replace('callguard/policy.json', 'x')\nopen('a.txt', 'w').write(s)\nEOF",
+        // A script that reads the policy and writes another file.
+        "python - <<'EOF'\nimport json\np = json.load(open('/home/u/AppData/Local/callguard/policy.json'))\njson.dump(p, open('new.json', 'w'))\nEOF",
+        "python -c \"import json;open('o.json','w').write(open('/home/u/.claude/settings.json').read())\"",
+    ];
+    for cmd in not_denied {
+        let got = shell_hit(&b, &unix, cmd);
+        assert!(
+            got.as_ref()
+                .is_none_or(|h| h.0 != "self-protect-write-shell"),
+            "{cmd}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn writes_to_the_install_directory_by_the_tools_are_denied() {
+    let unix = unix();
+    let b = Builtin::new(unix.clone(), &[], &[]).unwrap();
+    for f in [
+        "/home/u/AppData/Local/callguard/policy.json",
+        "/home/u/.config/callguard/policy.local.json",
+        "/home/u/AppData/Local/callguard/bin/callguard.exe",
+    ] {
+        let c = Call::new(at("Write", file_input(f), "/w/p", "/w/p"), &unix);
+        assert_eq!(
+            b.check(&c).map(|h| h.id),
+            Some("self-protect-write".into()),
+            "{f}"
+        );
+    }
+    let c = Call::new(
+        at("Write", file_input("/w/p/policy.json"), "/w/p", "/w/p"),
+        &unix,
+    );
+    assert!(b.check(&c).is_none());
+}
+
+#[test]
+fn the_shell_write_rule_can_be_disabled_by_id() {
+    let unix = unix();
+    let b = Builtin::new(unix.clone(), &["self-protect-write-shell".to_owned()], &[]).unwrap();
+    assert_eq!(
+        shell_hit(&b, &unix, "echo x > ~/.claude/settings.json"),
+        Some(("self-protect-shell".into(), Decision::Ask))
+    );
 }

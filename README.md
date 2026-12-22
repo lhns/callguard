@@ -241,6 +241,8 @@ Deny and ask also take:
 
 When nobody can answer a prompt (`--unattended`, or Claude's `dontAsk` mode), `ask` becomes `deny` (`"unattended_ask": "deny"`, the default; only the system layer can set `"ask"`). Errors then deny too.
 
+`"on_no_verdict": "ask"` (system layer only; default `"pass"`) makes a call that no deterministic layer could analyse (nah failed in shadow mode, the deadline passed) an enforced `ask` instead of leaving it to the harness; read tools are exempt. It needs a synchronous hook.
+
 ### Decision log
 
 JSONL, default `<user state dir>/callguard/decisions.jsonl`. It stores an input hash, not arguments, transcript text or judge reasons, unless `log.include_input` is true; then secrets in the input and the reason are masked (`[REDACTED]`, best effort, as in the replay sheet). The log is rotated when it passes `log.max_bytes` (default 64 MiB): `decisions.jsonl` becomes `decisions.1.jsonl`, older files shift up, and `log.keep` (default 4) of them stay. The deny streak reads only the current file.
