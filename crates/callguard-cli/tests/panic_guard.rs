@@ -33,7 +33,7 @@ fn decision(stdout: &str) -> String {
 
 #[test]
 fn claude_and_hermes_hooks_block_with_exit_2() {
-    for harness in ["claude", "hermes"] {
+    for harness in ["claude", "codex", "hermes"] {
         let (code, out, err) = run(&["hook", harness, "--test-panic"]);
         assert_eq!(
             code, 2,

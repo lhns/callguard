@@ -2206,6 +2206,27 @@ fn builtin() {
             "deny",
         ),
         (
+            "write codex config",
+            "apply_patch",
+            file_input("/home/u/.codex/config.toml"),
+            "self-protect-write",
+            "deny",
+        ),
+        (
+            "write codex requirements",
+            "apply_patch",
+            file_input("/etc/codex/requirements.toml"),
+            "self-protect-write",
+            "deny",
+        ),
+        (
+            "shell into codex config",
+            "Bash",
+            bash_input("echo x >> ~/.codex/config.toml"),
+            "self-protect-shell",
+            "ask",
+        ),
+        (
             "write opencode plugin",
             "write",
             file_input("/home/u/.config/opencode/plugins/a.js"),

@@ -45,7 +45,7 @@ Verdicts: **same** (behaves as Claude), **stricter** (callguard asks or denies w
 
 | Feature | Verdict | Why |
 | --- | --- | --- |
-| Protected paths | same | One list (`.git`, `.config/git`, `.vscode`, `.idea`, `.husky`, `.claude`, shell start-up files, `.mcp.json`, ...): writes go to the judge in the default rules, and allow rules and wildcards cannot reach them. callguard adds `.callguard`, `.opencode`, `.pi`, `.hermes`. |
+| Protected paths | same | One list (`.git`, `.config/git`, `.vscode`, `.idea`, `.husky`, `.claude`, shell start-up files, `.mcp.json`, ...): writes go to the judge in the default rules, and allow rules and wildcards cannot reach them. callguard adds `.callguard`, `.opencode`, `.pi`, `.hermes`, `.codex`. |
 | Symlinks | same | Allow needs the requested path and its target to match; deny and ask match either. A carved path is stopped when its target is not carved. |
 | Additional directories | same | `permissions.additionalDirectories`, `additional_dirs` in the request, `--add-dir`. Home, roots and network paths are refused. A project's entries need `callguard trust`, as Claude's need the workspace trust dialog. |
 | Reads inside the working directories | same | Rule `read-in-project`. |

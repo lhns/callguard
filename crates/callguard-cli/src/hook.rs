@@ -1,6 +1,6 @@
-//! `callguard hook claude|hermes|generic`. A misconfigured hook must still
-//! block, so every usage error exits 2 (Claude and Hermes treat other non-zero
-//! exits as "run the tool").
+//! `callguard hook claude|codex|hermes|generic`. A misconfigured hook must still
+//! block, so every usage error exits 2 with a message (Claude, Codex and Hermes
+//! treat other non-zero exits as "run the tool").
 
 use std::io::{Read, Write};
 
@@ -13,7 +13,7 @@ use callguard::schema::{Request, Verdict};
 use crate::engine_child;
 use crate::flags::{self, FlagError, Kind, spec};
 
-const USAGE: &str = "usage: callguard hook claude|hermes|generic [flags]
+const USAGE: &str = "usage: callguard hook claude|codex|hermes|generic [flags]
 
 Flags:
   --policy PATH         system policy file (default: the platform default)
@@ -31,15 +31,19 @@ Flags:
                         home directory, a relative path is relative to this
                         process's directory)
 
+codex answers PreToolUse and PermissionRequest (register both). Codex cannot
+ask from PreToolUse, so an ask is a deny there; in PermissionRequest an ask
+says nothing and Codex asks the person. See the README for requirements.toml.
+
 claude also answers InstructionsLoaded events (register the hook for them
 too; it prints nothing): the loaded file paths are recorded per session in
 <state dir>/callguard/instructions/ and their text goes to the llm judge as
 unverified context.
 ";
 
-/// Runs a hook adapter. Usage errors exit 2: Claude and Hermes treat exit 2 as
-/// a block and any other non-zero exit as "run the tool"; the plugins block on
-/// any non-zero exit.
+/// Runs a hook adapter. Usage errors exit 2: Claude, Codex and Hermes treat
+/// exit 2 as a block and any other non-zero exit as "run the tool"; the plugins
+/// block on any non-zero exit.
 pub fn run(
     args: &[String],
     stdin: &mut dyn Read,
@@ -50,7 +54,7 @@ pub fn run(
         let _ = stderr.write_all(USAGE.as_bytes());
         return 2;
     };
-    if !matches!(name.as_str(), "claude" | "hermes" | "generic") {
+    if !matches!(name.as_str(), "claude" | "codex" | "hermes" | "generic") {
         let _ = write!(
             stderr,
             "callguard hook: unknown harness {name:?}; blocking the call\n\n{USAGE}"
@@ -113,6 +117,9 @@ pub fn run(
         instructions_dir: (name == "claude")
             .then(callguard::instructions::default_dir)
             .flatten(),
+        session_dir: (name == "codex")
+            .then(|| std::env::current_dir().ok())
+            .flatten(),
     };
     let policy_path = f.opt_str("policy");
     let test_engine = f.str("test-engine");
@@ -145,6 +152,7 @@ pub fn run(
     };
     match name.as_str() {
         "claude" => hook::claude_reviewing(stdin, stdout, stderr, &opt, &d, &review),
+        "codex" => hook::codex(stdin, stdout, stderr, &opt, &d),
         "hermes" => hook::hermes(stdin, stdout, stderr, &opt, &d),
         _ => hook::generic(stdin, stdout, stderr, &opt, &d),
     }
@@ -164,13 +172,13 @@ mod tests {
         )
     }
 
-    /// Every usage error must block (exit 2), never exit 1 or 64, which Claude
-    /// and Hermes treat as "run the tool".
+    /// Every usage error must block (exit 2), never exit 1 or 64, which Claude,
+    /// Codex and Hermes treat as "run the tool".
     #[test]
     fn usage_errors_exit_2() {
         assert_eq!(run_hook(&[]), 2, "no harness");
         assert_eq!(run_hook(&["claud"]), 2, "unknown harness");
-        for h in ["claude", "hermes", "generic"] {
+        for h in ["claude", "codex", "hermes", "generic"] {
             assert_eq!(run_hook(&[h, "--bogus"]), 2, "{h} bad flag");
             assert_eq!(run_hook(&[h, "--context", "novalue"]), 2, "{h} bad context");
             assert_eq!(run_hook(&[h, "extra"]), 2, "{h} extra argument");
@@ -181,7 +189,7 @@ mod tests {
             "hermes --allow-in-auto"
         );
         assert_eq!(run_hook(&["generic", "--allow-in-auto"]), 2);
-        for h in ["hermes", "generic"] {
+        for h in ["codex", "hermes", "generic"] {
             assert_eq!(
                 run_hook(&[h, "--review-in-auto"]),
                 2,

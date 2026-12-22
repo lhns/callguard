@@ -1,6 +1,6 @@
 # callguard
 
-callguard decides whether one pending coding-agent tool call may run without a human prompt. It answers `allow`, `ask` or `deny`, with a reason, the layer and rule that decided, and a confidence. It works as a peer of Claude Code's auto-mode classifier for any harness, through hook adapters for Claude Code, Hermes, opencode and pi.
+callguard decides whether one pending coding-agent tool call may run without a human prompt. It answers `allow`, `ask` or `deny`, with a reason, the layer and rule that decided, and a confidence. It works as a peer of Claude Code's auto-mode classifier for any harness, through hook adapters for Claude Code, Codex, Hermes, opencode and pi.
 
 **callguard is built on [nah](https://github.com/manuelschipper/nah)**, Manuel Schipper's deterministic guard against catastrophic agent actions (MIT). nah's engine is compiled into the binary and analyses every call: it follows `bash -c`, `xargs` and pipelines, works out what a command would really do to files and the network, and blocks the dangerous ones. callguard adds what sits around it: self-protection, policy rules in Claude Code's syntax, an LLM judge for what nah leaves open, and adapters for each harness.
 
@@ -82,6 +82,7 @@ All hook commands take the same flags:
 | Harness | Status |
 | --- | --- |
 | Claude Code | verified against the hooks docs and real sessions (2.1.318) |
+| Codex | verified against 0.179.0 on Linux: its source, and runs with a mock model API |
 | Hermes | verified against current docs, not run against a live Hermes; Hermes 0.19 unverified |
 | opencode 2.x | unverified, untested (shape from docs and nah's adapter) |
 | pi | untested (shape from the pi extension docs) |
@@ -109,6 +110,65 @@ How callguard's answers meet Claude's:
 - For `AskUserQuestion` and `ExitPlanMode` an `allow` is also dropped (they need `updatedInput`); `ask` and `deny` still apply.
 - `permission_mode: dontAsk` counts as unattended.
 - The hook exits 0 with a JSON decision, or 2 with the reason on stderr. Claude runs the tool after any other non-zero exit, so callguard never uses one: a usage error in the hook command (unknown harness, bad flag) or a mistyped verb also exits 2. Keep `onFailure: "block"` so a timeout blocks too; leave it out only while trying callguard in shadow mode.
+
+### Codex
+
+The administrator puts the hooks in `/etc/codex/requirements.toml`, owned by root, like the binary and the policy:
+
+```toml
+allow_managed_hooks_only = true   # ignore user, project and plugin hooks
+allow_login_shell = false         # no start-up files the agent could edit
+
+[features]
+hooks = true          # else a user's config can switch every hook off
+unified_exec = false  # no write_stdin, which gets no PreToolUse
+
+[hooks]
+managed_dir = "/usr/local/lib/callguard"
+
+[[hooks.PreToolUse]]
+matcher = "*"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/usr/local/lib/callguard/callguard hook codex --policy /etc/callguard/policy.json"
+timeout = 15
+onFailure = "block"
+
+[[hooks.PermissionRequest]]
+matcher = "*"
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "/usr/local/lib/callguard/callguard hook codex --policy /etc/callguard/policy.json"
+timeout = 15
+onFailure = "block"
+```
+
+Keep every line: without `onFailure = "block"` Codex runs the tool when the hook is missing, crashes or times out.
+
+| callguard | `PreToolUse` | `PermissionRequest` |
+| --- | --- | --- |
+| `allow` | nothing: Codex's own flow goes on | allow |
+| `ask` | deny, with the reason | nothing: the person is asked |
+| `deny` | deny, with the reason | deny |
+
+- **An `ask` cannot be approved.** Codex has no ask before a call: it would run it. So a call callguard would ask about is denied.
+- **Only an enforced verdict blocks.** In shadow mode, and with `llm.enabled: false` for calls no rule or nah decides, callguard says nothing and Codex runs the call under its own approval policy and sandbox. The default judge starts in shadow, so for callguard to decide every call set `llm.mode: "enforce"` (with a key).
+- **Codex's own tools** such as `update_plan` are unknown tools, so an enforcing judge or the fallback decides them. Allow the harmless ones by name in `permissions.allow`.
+- With `approval_policy = "never"` the call counts as unattended. The judge gets no transcript from Codex.
+- `PermissionRequest` also fires for MCP tools that need approval, and an `allow` there approves them.
+- A patch is checked file by file, moves and deletes included.
+
+Hooks do not see everything, so keep the sandbox or container as the limit:
+
+- what is typed into a running command (`write_stdin`), unless `unified_exec = false`;
+- hosted tools that run at the model provider, such as web search;
+- a command's `shell`, `tty` and requested sandbox escalation: `PreToolUse` sends its text and working directory only;
+- commands you type yourself with `!`;
+- Codex starts the hook with your shell (`-c`); zsh reads `~/.zshenv` even then, so give the agent's user bash.
+
+Windows is not verified: commands there are PowerShell, which callguard would read as bash.
 
 ### Hermes
 

@@ -22,7 +22,7 @@ const USAGE: &str = "callguard - allow, ask or deny a coding-agent tool call
 
 Usage:
   callguard decide [flags]          request JSON on stdin, verdict JSON on stdout
-  callguard hook <harness> [flags]  harness hook: claude, hermes, generic (opencode, pi plugins)
+  callguard hook <harness> [flags]  harness hook: claude, codex, hermes, generic (opencode, pi plugins)
   callguard plugin <harness>        print the opencode or pi plugin source
   callguard policy check [flags]    load, merge and lint the policy layers
   callguard backends init           write a template backends.json (judge keys and endpoints)
@@ -68,8 +68,8 @@ fn main() {
 }
 
 /// Runs `dispatch`; a panic in it never fails open. Each verb answers with
-/// the fallback the harness honours: Claude and Hermes hooks block with exit
-/// 2 (Claude treats any other non-zero exit as "run the tool"), the generic
+/// the fallback the harness honours: Claude, Codex and Hermes hooks block with
+/// exit 2 (Claude treats any other non-zero exit as "run the tool"), the generic
 /// hook prints a deny verdict and exits 0 like every other generic answer, and
 /// `decide` prints a fallback verdict with its documented exit 3 for failures.
 fn guarded(
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn a_panic_in_a_claude_or_hermes_hook_exits_2() {
-        for harness in ["claude", "hermes", "bogus"] {
+        for harness in ["claude", "codex", "hermes", "bogus"] {
             let (code, out, err) = panicking(&["hook", harness, "--log", "-"]);
             assert_eq!(code, 2, "{harness}");
             assert!(out.is_empty(), "{harness}: stdout {out:?}");

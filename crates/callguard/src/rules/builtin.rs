@@ -11,13 +11,16 @@ pub struct Hit {
 }
 
 /// The files that carry hook and policy configuration.
-const PROTECTED_GLOBS: [&str; 12] = [
+const PROTECTED_GLOBS: [&str; 15] = [
     "**/.claude/settings.json",
     "**/.claude/settings.local.json",
     "**/.callguard/**",
     "/etc/callguard/**",
     "**/.hermes/config.yaml",
     "**/.hermes/shell-hooks-allowlist.json",
+    "**/.codex/config.toml",
+    "**/.codex/hooks.json",
+    "/etc/codex/**",
     "**/.config/opencode/plugins/**",
     "**/.opencode/plugins/**",
     "**/.pi/agent/extensions/**",
@@ -37,7 +40,7 @@ const SECRET_READ_GLOBS: [&str; 1] = ["**/callguard/backends.json"];
 static PROTECTED_SHELL: LazyLock<Regex> = LazyLock::new(|| {
     builtin_regex(concat!(
         r"(?i)\.claude/(?:settings|[^/\s]*[*?\[])|\.callguard\b|/etc/callguard|programdata/callguard",
-        r"|\.hermes/(?:config\.yaml|shell-hooks-allowlist\.json|[^/\s]*[*?\[])|\.config/opencode/plugins|\.opencode/plugins|\.pi/(?:agent/)?extensions|callguard/instructions|callguard/backends\.json"
+        r"|\.hermes/(?:config\.yaml|shell-hooks-allowlist\.json|[^/\s]*[*?\[])|\.codex/(?:config\.toml|hooks\.json|[^/\s]*[*?\[])|/etc/codex\b|\.config/opencode/plugins|\.opencode/plugins|\.pi/(?:agent/)?extensions|callguard/instructions|callguard/backends\.json"
     ))
 });
 
