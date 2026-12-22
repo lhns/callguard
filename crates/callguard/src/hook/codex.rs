@@ -137,7 +137,7 @@ fn codex_inner(
     if in0.cwd.is_empty() {
         return refuse(err_out, "bad hook input: missing cwd");
     }
-    let calls = match tool_calls(&in0.tool_name, in0.tool_input, &in0.cwd) {
+    let (calls, relative) = match tool_calls(&in0.tool_name, in0.tool_input, &in0.cwd) {
         Ok(c) => c,
         Err(e) => {
             return refuse(
@@ -193,6 +193,13 @@ fn codex_inner(
         }
     }
 
+    // `PermissionRequest` names the session's directory even for a patch that
+    // runs in another one (a shell call with `workdir` or `cd`), so a relative
+    // path there may not be the file that gets written: never allow on it.
+    if event == PERMISSION && relative && worst == Answer::Allow {
+        worst = Answer::Pass;
+    }
+
     let decision = match (event, worst) {
         (PRE, Answer::Ask(m) | Answer::Failed(m)) => Some(pre_deny(&format!("{m} {NEEDS_PERSON}"))),
         (PRE, Answer::Deny(m)) => Some(pre_deny(&m)),
@@ -238,13 +245,13 @@ fn raw(v: &serde_json::Value) -> Result<Box<RawValue>, String> {
     serde_json::value::to_raw_value(v).map_err(|e| e.to_string())
 }
 
-/// The callguard calls one Codex call stands for: one per file of a patch,
-/// else one.
+/// The callguard calls one Codex call stands for (one per file of a patch,
+/// else one), and whether a patch names a relative path.
 fn tool_calls(
     name: &str,
     input: Option<Box<RawValue>>,
     cwd: &str,
-) -> Result<Vec<ToolCall>, String> {
+) -> Result<(Vec<ToolCall>, bool), String> {
     let object = || -> Result<serde_json::Map<String, serde_json::Value>, String> {
         let text = input.as_deref().map_or("null", RawValue::get);
         serde_json::from_str(text).map_err(|_| "tool_input is not an object".to_owned())
@@ -261,10 +268,11 @@ fn tool_calls(
                 }
                 _ => return Err("no command".into()),
             };
-            Ok(vec![ToolCall {
+            let call = ToolCall {
                 name: name.into(),
                 input,
-            }])
+            };
+            Ok((vec![call], false))
         }
         "apply_patch" => {
             let o = object()?;
@@ -272,20 +280,25 @@ fn tool_calls(
                 .get("command")
                 .and_then(serde_json::Value::as_str)
                 .ok_or("no patch")?;
-            patch_files(patch, cwd)?
-                .into_iter()
+            let (files, relative) = patch_files(patch, cwd)?;
+            let calls = files
+                .iter()
                 .map(|f| {
                     Ok(ToolCall {
                         name: name.into(),
                         input: Some(raw(&f.input())?),
                     })
                 })
-                .collect()
+                .collect::<Result<_, String>>()?;
+            Ok((calls, relative))
         }
-        _ => Ok(vec![ToolCall {
-            name: tool_name(name),
-            input,
-        }]),
+        _ => {
+            let call = ToolCall {
+                name: tool_name(name),
+                input,
+            };
+            Ok((vec![call], false))
+        }
     }
 }
 
@@ -366,11 +379,52 @@ impl PatchFile {
     }
 }
 
-/// Every file a patch writes, moves or deletes. It reads at least as many
+/// A patch path as Codex resolves it (`PathUri::join`): against `cwd`, with
+/// `.` and `..` taken by name, before any symlink. `~` and `$VAR` are names.
+/// The second value says whether `path` was relative.
+fn join_path(cwd: &str, path: &str) -> Result<(String, bool), String> {
+    if path.contains('\0') {
+        return Err("a path with a NUL byte".into());
+    }
+    let windows = cwd.starts_with("\\\\") || cwd.as_bytes().get(1) == Some(&b':');
+    let slashes = |s: &str| {
+        if windows {
+            s.replace('\\', "/")
+        } else {
+            s.to_owned()
+        }
+    };
+    let (cwd, path) = (slashes(cwd), slashes(path));
+    let relative = !(path.starts_with('/') || windows && path.as_bytes().get(1) == Some(&b':'));
+    let full = if relative {
+        format!("{cwd}/{path}")
+    } else {
+        path
+    };
+    let root = full.len() - full.trim_start_matches('/').len();
+    // A drive letter stays.
+    let anchor = usize::from(windows && root == 0);
+    let mut parts: Vec<&str> = Vec::new();
+    for part in full.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > anchor {
+                    parts.pop();
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    Ok((format!("{}{}", &full[..root], parts.join("/")), relative))
+}
+
+/// Every file a patch writes, moves or deletes, and whether any path in it is
+/// relative. It reads at least as many
 /// headers as Codex's parser (`apply-patch/src/streaming_parser.rs`), which
 /// trims a header line before matching it: a line Codex takes as context is
 /// at worst one path too many. Anything it cannot read is an error.
-fn patch_files(patch: &str, cwd: &str) -> Result<Vec<PatchFile>, String> {
+fn patch_files(patch: &str, cwd: &str) -> Result<(Vec<PatchFile>, bool), String> {
     let mut lines: Vec<&str> = patch.trim().lines().collect();
     // The heredoc wrapper Codex's lenient mode strips.
     if lines.len() >= 4
@@ -385,14 +439,7 @@ fn patch_files(patch: &str, cwd: &str) -> Result<Vec<PatchFile>, String> {
     {
         return Err("the patch lacks its begin or end line".into());
     }
-    let absolute = |p: &str| {
-        if p.starts_with('/') || std::path::Path::new(p).is_absolute() {
-            p.to_owned()
-        } else {
-            // Joined here: Codex takes `~` literally.
-            format!("{}/{p}", cwd.trim_end_matches('/'))
-        }
-    };
+    let mut relative = false;
     let mut files: Vec<PatchFile> = Vec::new();
     // The file that + and - lines belong to.
     let mut at = 0;
@@ -410,8 +457,10 @@ fn patch_files(patch: &str, cwd: &str) -> Result<Vec<PatchFile>, String> {
             if op == PatchOp::MoveTo && files.is_empty() {
                 return Err("a move without a file".into());
             }
+            let (path, was_relative) = join_path(cwd, path)?;
+            relative |= was_relative;
             files.push(PatchFile {
-                path: absolute(path),
+                path,
                 op,
                 removed: String::new(),
                 added: String::new(),
@@ -434,7 +483,7 @@ fn patch_files(patch: &str, cwd: &str) -> Result<Vec<PatchFile>, String> {
     if files.is_empty() {
         return Err("the patch names no file".into());
     }
-    Ok(files)
+    Ok((files, relative))
 }
 
 #[cfg(test)]

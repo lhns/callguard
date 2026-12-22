@@ -1,0 +1,1 @@
+{"session_id": "s1", "turn_id": "t1", "transcript_path": "/home/agent/.codex/sessions/rollout.jsonl", "cwd": "/home/agent/work", "hook_event_name": "PermissionRequest", "model": "gpt-5.5", "permission_mode": "default", "tool_name": "mcp__demo__touch", "tool_input": {}}

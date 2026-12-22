@@ -358,3 +358,123 @@ fn the_project_is_the_sessions_directory_not_the_commands() {
     run(&body, &Options::default(), &d);
     assert_eq!(*got.lock().unwrap(), session.to_string_lossy());
 }
+
+/// `PermissionRequest` gives a patch's paths the wrong base when the patch
+/// runs in another directory, so a relative path is never allowed there.
+#[test]
+fn a_permission_request_never_allows_a_relative_patch_path() {
+    let allow = |_: &Request| verdict(Decision::Allow);
+    let deny = |_: &Request| verdict(Decision::Deny);
+    for (body, want) in [
+        ("*** Add File: a\n+x", ""),
+        ("*** Add File: /w/p/a\n+x", "allow"),
+        ("*** Add File: /w/p/a\n+x\n*** Delete File: b", ""),
+    ] {
+        let body = payload(PERMISSION, "apply_patch", patch(body));
+        let (out, _, _) = run(&body, &Options::default(), &allow);
+        assert_eq!(decision(PERMISSION, &out), want, "{body}");
+        let (out, _, _) = run(&body, &Options::default(), &deny);
+        assert_eq!(decision(PERMISSION, &out), "deny", "{body}");
+    }
+}
+
+#[test]
+fn a_patch_path_is_resolved_as_codex_resolves_it() {
+    for (path, want) in [
+        ("../x", "/w/x"),
+        ("a/./b/../c", "/w/p/a/c"),
+        ("../../../../etc/passwd", "/etc/passwd"),
+        ("/w/p/../../etc//hosts", "/etc/hosts"),
+        ("file:///etc/x", "/w/p/file:/etc/x"),
+        ("%2e%2e/x", "/w/p/%2e%2e/x"),
+        ("a\\..\\b", "/w/p/a\\..\\b"),
+        ("$HOME/x", "/w/p/$HOME/x"),
+    ] {
+        assert_eq!(join_path("/w/p", path).unwrap().0, want, "{path}");
+    }
+    assert_eq!(join_path("C:\\w\\p", "..\\..\\..\\x").unwrap().0, "C:/x");
+    assert!(join_path("/w/p", "a\0b").is_err());
+}
+
+/// The mapping against the real engine and the default rules.
+#[test]
+fn a_patch_meets_the_default_rules() {
+    use crate::engine::{Engine, LoadOptions, LogTarget, Options as EngineOptions};
+    use crate::policy::UserConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let policy = dir.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        r#"{"policy_version":1,"llm":{"enabled":false},"nah":{"enabled":false}}"#,
+    )
+    .unwrap();
+    let cwd = project.to_string_lossy().replace('\\', "/");
+    let engine = Engine::load(LoadOptions {
+        system_policy: Some(policy.to_string_lossy().into_owned()),
+        project_dir: cwd.clone(),
+        user_config_dir: UserConfig::None,
+        options: EngineOptions {
+            log: LogTarget::Off,
+            ..Default::default()
+        },
+    })
+    .unwrap();
+    let verdicts = |body: &str| {
+        let seen = Mutex::new(Vec::new());
+        let d = |r: &Request| {
+            let v = engine.decide(r);
+            seen.lock()
+                .unwrap()
+                .push((v.decision, v.layer.clone(), v.rule.clone()));
+            v
+        };
+        let input = payload(PRE, "apply_patch", patch(body)).replace("/w/p", &cwd);
+        let (_, err, code) = run(&input, &Options::default(), &d);
+        assert_eq!(code, 0, "{err}");
+        seen.into_inner().unwrap()
+    };
+    for body in [
+        "*** Add File: a\n+x",
+        "*** Delete File: src/a",
+        "*** Add File: $HOME/a\n+x",
+    ] {
+        let got = verdicts(body);
+        assert_eq!(
+            (got[0].0, got[0].2.as_str()),
+            (Decision::Allow, "write-in-project"),
+            "{body}"
+        );
+    }
+    for body in ["*** Add File: ../x\n+x", "*** Delete File: a/../../x"] {
+        assert_eq!(verdicts(body)[0].1, "none", "{body}");
+    }
+    let got = verdicts("*** Add File: ../.codex/config.toml\n+x");
+    assert_eq!(
+        (got[0].0, got[0].2.as_str()),
+        (Decision::Deny, "self-protect-write")
+    );
+}
+
+/// Payloads as Codex 0.179.0 sent them (ids shortened).
+#[test]
+fn recorded_payloads_are_read() {
+    for (name, tool, files) in [
+        ("codex_pre_bash.json", "Bash", 1),
+        ("codex_pre_apply_patch_intercepted.json", "apply_patch", 1),
+        ("codex_permission_mcp.json", "mcp__demo__touch", 1),
+    ] {
+        let p = format!("{}/testdata/hook/{name}", env!("CARGO_MANIFEST_DIR"));
+        let body = std::fs::read_to_string(p).unwrap();
+        let seen = Mutex::new(Vec::new());
+        let d = |r: &Request| {
+            seen.lock().unwrap().push(r.tool.name.clone());
+            verdict(Decision::Allow)
+        };
+        let (_, err, code) = run(&body, &Options::default(), &d);
+        assert_eq!(code, 0, "{name}: {err}");
+        assert_eq!(seen.into_inner().unwrap(), vec![tool; files], "{name}");
+    }
+}

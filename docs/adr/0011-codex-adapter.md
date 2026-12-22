@@ -11,6 +11,7 @@ Codex (0.179.0) has `PreToolUse` and `PermissionRequest` command hooks. Its `Pre
 - Unenforced verdicts (shadow mode, judge off) say nothing, as in the other adapters. `judge-skipped-attended` is an ask: it relies on a prompt Codex does not have.
 - `apply_patch` is one write call per file it adds, updates, deletes or moves to; the strictest decides. A patch that cannot be read is blocked.
 - Only `Bash`, `apply_patch`, `view_image` and `mcp__*` get a tool kind. Another tool whose name callguard knows from a different harness is renamed `codex:<name>`, so it stays unknown.
+- Patch paths are resolved as Codex does it, `..` by name. `PermissionRequest` does not say which directory a patch runs in, so a patch with a relative path is never allowed there.
 - The project is the session's directory (the hook process's, or `workspace_cwd`), not a command's `workdir`, which the model chooses.
 
 ## Consequences

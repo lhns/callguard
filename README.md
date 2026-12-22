@@ -157,7 +157,7 @@ Keep every line: without `onFailure = "block"` Codex runs the tool when the hook
 - **Only an enforced verdict blocks.** In shadow mode, and with `llm.enabled: false` for calls no rule or nah decides, callguard says nothing and Codex runs the call under its own approval policy and sandbox. The default judge starts in shadow, so for callguard to decide every call set `llm.mode: "enforce"` (with a key).
 - **Codex's own tools** such as `update_plan` are unknown tools, so an enforcing judge or the fallback decides them. Allow the harmless ones by name in `permissions.allow`.
 - With `approval_policy = "never"` the call counts as unattended. The judge gets no transcript from Codex.
-- `PermissionRequest` also fires for MCP tools that need approval, and an `allow` there approves them.
+- `PermissionRequest` also fires for MCP tools that need approval and for a command that wants to leave the sandbox or reach the network. An `allow` there grants that, judged on the command or tool call. A patch with relative paths is never allowed there, only denied or left to the person.
 - A patch is checked file by file, moves and deletes included.
 
 Hooks do not see everything, so keep the sandbox or container as the limit:
