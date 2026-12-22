@@ -837,6 +837,296 @@ fn writes_then_runs(lines: &[Vec<Stage>], stage: &Stage) -> bool {
     })
 }
 
+/// Programs that only print, search or record their words.
+const TEXT_PROGRAMS: [&str; 8] = [
+    "echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "ack",
+];
+
+/// Programs and flags that run the text they are given, or text another stage
+/// wrote; a command with one of them keeps all its words.
+fn runs_text(name: &str) -> bool {
+    SHELLS.contains(&name)
+        || POWERSHELLS.contains(&name)
+        || is_interpreter(name)
+        || matches!(
+            name,
+            "eval"
+                | "xargs"
+                | "ssh"
+                | "source"
+                | "."
+                | "exec"
+                | "watch"
+                | "parallel"
+                | "su"
+                | "at"
+                | "batch"
+                | "sudoedit"
+                | "start-process"
+                | "invoke-expression"
+                | "iex"
+                | "invoke-command"
+        )
+}
+
+/// The command with the quoted words of printing and recording commands
+/// blanked: `echo "run terraform destroy"`, `rg "kubectl delete" docs/`,
+/// `git commit -m "why git push --force is banned"`. A rule that reads
+/// what executes must not fire on words that only get printed, searched for or
+/// stored. Only a quoted word with a blank in it is blanked, and only when the
+/// whole command runs no shell, interpreter, `eval`, `xargs` or `ssh`, has no
+/// substitution, no heredoc, and writes no file that it runs later. Anything
+/// the lexer or the search for the quoted text does not take in exactly stays.
+pub(crate) fn without_text_args(command: &str) -> String {
+    if !command.contains(['\'', '"'])
+        || command.contains("$(")
+        || command.contains('`')
+        || command.contains("<<")
+        || command.contains("<(")
+        || command.contains("${")
+    {
+        return command.to_owned();
+    }
+    let toks = lex(command, false);
+    let lines = pipelines(&toks);
+    let mut words: Vec<&str> = Vec::new();
+    for line in &lines {
+        for stage in line {
+            let Some((name, args)) = program(&stage.words) else {
+                continue;
+            };
+            if runs_text(&name)
+                || (name == "find"
+                    && args
+                        .iter()
+                        .any(|a| a.text.starts_with("-exec") || a.text == "-ok"))
+            {
+                return command.to_owned();
+            }
+            let free_text = TEXT_PROGRAMS.contains(&name.as_str())
+                || (name == "git"
+                    && args
+                        .iter()
+                        .any(|a| matches!(a.text.as_str(), "commit" | "tag" | "notes")))
+                || (name == "gh"
+                    && args
+                        .iter()
+                        .any(|a| matches!(a.text.as_str(), "create" | "comment" | "edit")));
+            if free_text && !writes_then_runs(&lines, stage) {
+                words.extend(
+                    args.iter()
+                        .filter(|a| a.quoted && a.text.contains(char::is_whitespace))
+                        .map(|a| a.text.as_str()),
+                );
+            }
+        }
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut at = 0;
+    for w in words {
+        let found = ['"', '\'']
+            .iter()
+            .filter_map(|q| {
+                let lit = format!("{q}{w}{q}");
+                command[at..].find(&lit).map(|i| (at + i, lit.len()))
+            })
+            .min();
+        if let Some((i, n)) = found {
+            out.push_str(&command[at..i]);
+            out.push_str("\"_\"");
+            at = i + n;
+        }
+    }
+    out.push_str(&command[at..]);
+    out
+}
+
+// --- sudo of a read-only command ---------------------------------------------
+
+/// Whether `command` has a `sudo` or `doas` and every one of them runs a
+/// read-only command (`ls`, `cat`, `journalctl`, `systemctl status`, `docker ps`
+/// ...). A `sudo` the small reader cannot place (inside a quoted string) or
+/// that runs anything else, or no command at all (`sudo -i`), is not.
+pub(crate) fn sudo_read_only(command: &str) -> bool {
+    let mut seen = false;
+    for seg in SEGMENT_SPLIT.split(command) {
+        let toks: Vec<&str> = seg
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '\'']))
+            .collect();
+        let at = toks
+            .iter()
+            .position(|t| matches!(prog_name(t, true).as_str(), "sudo" | "doas"));
+        let Some(i) = at else {
+            if seg.contains("sudo") || seg.contains("doas") {
+                return false;
+            }
+            continue;
+        };
+        let name = prog_name(toks[i], true);
+        let Some(valued) = wrapper(&name) else {
+            return false;
+        };
+        let j = skip_wrapper(&toks, i + 1, valued);
+        // Another word that names sudo later in the segment.
+        if toks[j.min(toks.len())..]
+            .iter()
+            .any(|t| matches!(prog_name(t, true).as_str(), "sudo" | "doas"))
+            || toks.get(j).is_none()
+            || !read_only_command(&toks[j..])
+        {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+/// Whether the command in `w` only reads.
+fn read_only_command(w: &[&str]) -> bool {
+    let name = prog_name(w[0], true);
+    let rest = &w[1..];
+    let has = |s: &str| rest.contains(&s);
+    let mut subs = rest.iter().filter(|a| !a.starts_with('-'));
+    let sub = subs.next().copied().unwrap_or("");
+    let sub2 = subs.next().copied().unwrap_or("");
+    let listing = |s: &str| {
+        matches!(
+            s,
+            "ls" | "list" | "ps" | "inspect" | "logs" | "show" | "status"
+        )
+    };
+    match name.as_str() {
+        "ls" | "cat" | "head" | "tail" | "less" | "more" | "stat" | "file" | "df" | "du" | "ps"
+        | "ss" | "netstat" | "lsof" | "dmesg" | "id" | "whoami" | "uname" | "uptime" | "free"
+        | "lsblk" | "blkid" | "lscpu" | "lsmod" | "lspci" | "lsusb" | "hostname" | "date"
+        | "pwd" | "which" | "wc" | "grep" | "egrep" | "fgrep" | "rg" | "readlink" | "realpath"
+        | "md5sum" | "sha256sum" | "w" | "who" | "last" | "getent" | "lvs" | "vgs" | "pvs"
+        | "tree" | "du.exe" => true,
+        "find" => !rest.iter().any(|a| {
+            matches!(
+                *a,
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "journalctl" => !rest.iter().any(|a| {
+            a.starts_with("--vacuum")
+                || matches!(*a, "--rotate" | "--flush" | "--sync" | "--relinquish-var")
+        }),
+        "systemctl" => matches!(
+            sub,
+            "status"
+                | "is-active"
+                | "is-enabled"
+                | "is-failed"
+                | "list-units"
+                | "list-unit-files"
+                | "list-timers"
+                | "list-sockets"
+                | "show"
+                | "cat"
+                | "list-dependencies"
+        ),
+        // `--format '{{.Config.Env}}'` prints the secrets of a container.
+        "docker" | "podman" if rest.iter().any(|a| a.contains(".Env")) => false,
+        "docker" | "podman" => {
+            matches!(
+                sub,
+                "ps" | "images"
+                    | "inspect"
+                    | "logs"
+                    | "stats"
+                    | "info"
+                    | "version"
+                    | "top"
+                    | "port"
+                    | "diff"
+                    | "history"
+            ) || (matches!(
+                sub,
+                "service"
+                    | "container"
+                    | "image"
+                    | "network"
+                    | "volume"
+                    | "node"
+                    | "stack"
+                    | "compose"
+                    | "swarm"
+            ) && listing(sub2))
+        }
+        "kubectl" => matches!(
+            sub,
+            "get"
+                | "describe"
+                | "logs"
+                | "top"
+                | "version"
+                | "cluster-info"
+                | "api-resources"
+                | "explain"
+        ),
+        "ip" => {
+            matches!(
+                sub,
+                "addr" | "address" | "a" | "link" | "l" | "route" | "r" | "neigh" | "rule"
+            ) && !rest.iter().any(|a| {
+                matches!(
+                    *a,
+                    "add" | "del" | "delete" | "set" | "flush" | "change" | "replace" | "append"
+                )
+            })
+        }
+        "crontab" => has("-l"),
+        "git" => {
+            let mut words = rest.iter();
+            let mut sub = "";
+            while let Some(w) = words.next() {
+                if matches!(*w, "-C" | "-c") {
+                    words.next();
+                } else if !w.starts_with('-') {
+                    sub = w;
+                    break;
+                }
+            }
+            matches!(
+                sub,
+                "status"
+                    | "log"
+                    | "diff"
+                    | "show"
+                    | "rev-parse"
+                    | "ls-files"
+                    | "describe"
+                    | "blame"
+                    | "shortlog"
+                    | "ls-remote"
+            )
+        }
+        "smartctl" => !rest.iter().any(|a| {
+            a.starts_with("-s")
+                || a.starts_with("-t")
+                || a.starts_with("--set")
+                || a.starts_with("--test")
+                || matches!(*a, "-X" | "-C")
+        }),
+        "ufw" => sub == "status",
+        "iptables" | "ip6tables" => has("-L") || has("-S") || has("--list"),
+        "nft" => sub == "list",
+        "zfs" | "zpool" => matches!(sub, "list" | "status" | "get" | "iostat" | "history"),
+        "wg" => sub == "show",
+        "dpkg" => has("-l") || has("-L") || has("-s") || has("--list"),
+        _ => false,
+    }
+}
+
 // --- pipe-to-shell ------------------------------------------------------------
 
 const FETCHERS: [&str; 6] = [

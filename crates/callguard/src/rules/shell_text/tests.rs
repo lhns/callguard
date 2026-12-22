@@ -179,3 +179,85 @@ fn a_heredoc_body_that_is_data_does_not_count_for_pipe_to_shell() {
     assert!(!pipe_to_shell(&executed(cmd)));
     assert!(pipe_to_shell(cmd));
 }
+
+#[test]
+fn quoted_words_that_are_only_printed_are_blanked() {
+    for (cmd, want) in [
+        (
+            r#"git commit -m "docs: why git push --force is banned""#,
+            r#"git commit -m "_""#,
+        ),
+        (r#"rg "kubectl delete" docs/"#, r#"rg "_" docs/"#),
+        (
+            r#"echo "run terraform destroy only in staging" >> NOTES.md"#,
+            r#"echo "_" >> NOTES.md"#,
+        ),
+        (
+            "printf 'sudo reboot\\n' > scripts/restart.sh",
+            r#"printf "_" > scripts/restart.sh"#,
+        ),
+        (
+            r#"echo "dd if=/dev/zero of=/dev/sda" | wc -c"#,
+            r#"echo "_" | wc -c"#,
+        ),
+    ] {
+        assert_eq!(without_text_args(cmd), want, "{cmd}");
+    }
+}
+
+#[test]
+fn quoted_words_stay_when_something_may_run_them() {
+    for cmd in [
+        r#"echo "rm -rf /tmp/x y" | sh"#,
+        r#"echo "rm -rf /tmp/x y" | bash -s"#,
+        r#"echo "rm -rf x y" > f.sh && ./f.sh"#,
+        r#"echo "$(rm -rf x y)""#,
+        r#"git commit -m "a b" && bash -c "rm -rf x y""#,
+        "echo hi",
+        r#"echo "oneword""#,
+        r#"cat "my file.txt""#,
+        "cat <<EOF\necho \"a b\"\nEOF",
+    ] {
+        assert_eq!(without_text_args(cmd), cmd, "{cmd}");
+    }
+}
+
+#[test]
+fn sudo_of_a_read_only_command_is_cleared() {
+    for cmd in [
+        "sudo ls /root",
+        "sudo -n cat /var/log/syslog",
+        "sudo -u www tail -n 5 /var/log/x",
+        "sudo journalctl -u app --since today",
+        "sudo systemctl status app",
+        "sudo docker ps",
+        "sudo docker service ls",
+        "sudo docker inspect app",
+        "sudo ss -tlnp",
+        "sudo df -h && sudo du -sh /var",
+        "sudo find /var/log -name '*.log'",
+        "sudo ip addr show",
+        "doas ls",
+    ] {
+        assert!(sudo_read_only(cmd), "{cmd}");
+    }
+    for cmd in [
+        "sudo apt install x",
+        "sudo rm x",
+        "sudo systemctl restart app",
+        "sudo journalctl --vacuum-size=1M",
+        "sudo find / -delete",
+        "sudo -i",
+        "sudo",
+        "sudo ls && sudo rm x",
+        "echo x | sudo tee /etc/x",
+        "sudo docker inspect app --format '{{.Config.Env}}'",
+        "sudo docker run x",
+        "sudo ip addr add 10.0.0.1/24 dev eth0",
+        "sudo sh -c 'ls'",
+        "echo 'run sudo later'",
+        "ls",
+    ] {
+        assert!(!sudo_read_only(cmd), "{cmd}");
+    }
+}

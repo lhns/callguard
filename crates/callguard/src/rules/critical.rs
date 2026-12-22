@@ -2,7 +2,7 @@
 //! afford (a root, home, drive, the working directory or a parent of it) must
 //! be confirmed by a human. Pure over the words of the call.
 
-use super::builtin::removal;
+use super::builtin::{command_start, removal};
 use super::*;
 use crate::hostmeta::rough_argvs;
 
@@ -15,6 +15,15 @@ static TAINT: LazyLock<Regex> = LazyLock::new(|| {
         r"(?:\$\(\s*(?:pwd|git\s+rev-parse\s+--show-toplevel)\s*\)",
         r"|`\s*(?:pwd|git\s+rev-parse\s+--show-toplevel)\s*`",
         r"|\$PWD\b|\$\{PWD\})"
+    ))
+});
+
+/// A command that works elsewhere (`docker run`, `kubectl exec`, `ssh`) or
+/// feeds source to an interpreter by heredoc.
+static NOT_LOCAL: LazyLock<Regex> = LazyLock::new(|| {
+    builtin_regex(concat!(
+        r"(?i)(?:^|[\s;&|(])(?:docker|podman|nerdctl|kubectl|oc|ssh|lxc|incus|vagrant|nsenter)(?:\.exe)?\s",
+        r"|(?i)\b(?:python[\d.]*|node|ruby|perl|php)\b[^\n]*<<"
     ))
 });
 
@@ -137,6 +146,13 @@ struct Scan<'a> {
     /// that the same command made (see `ownership`). Their run-time and glob
     /// shapes do not count; a literal critical path still does.
     exempt: &'a [String],
+    /// The `rm-outside-project` pass: a recursive delete, `find -delete` or
+    /// recursive chmod/chown of a path outside the working and project
+    /// directories counts too.
+    outside: bool,
+    /// Set while a target the command made itself is read: the outside check
+    /// does not apply to it.
+    made: std::cell::Cell<bool>,
 }
 
 /// Why `commands` (raw text) or `nah` (the argv nah found, nested ones
@@ -144,6 +160,8 @@ struct Scan<'a> {
 /// against `cwd`. The raw text is read without a shell parse, so a form it
 /// cannot spell is not found there; Windows 8.3 short names (`USERNA~1`) are
 /// not expanded at all. `exempt` lists the targets the command made itself.
+/// With `outside`, a recursive change of a path beyond the working and project
+/// directories counts as well (see [`Scan::outside`]).
 pub(crate) fn find(
     env: &Env,
     cwd: &str,
@@ -151,7 +169,13 @@ pub(crate) fn find(
     nah: &[Vec<String>],
     commands: &[&str],
     exempt: &[String],
+    outside: bool,
 ) -> Option<String> {
+    // Paths inside a container, a cluster or another host are not this
+    // machine's, and an interpreter's source only mentions them.
+    if outside && commands.iter().any(|c| NOT_LOCAL.is_match(c)) {
+        return None;
+    }
     let tainted = commands
         .iter()
         .flat_map(|c| TAINT.captures_iter(c).map(|m| m[1].to_owned()))
@@ -162,6 +186,8 @@ pub(crate) fn find(
         project,
         tainted,
         exempt,
+        outside,
+        made: std::cell::Cell::new(false),
     };
     // `bash -c 'rm -rf /usr'` hands the script over as one word.
     let mut argvs = nah.to_vec();
@@ -197,6 +223,11 @@ impl Scan<'_> {
     /// may have cut out of a substitution.
     fn run(&self, argvs: &[Vec<String>], lenient: bool) -> Option<String> {
         let mut cd = false;
+        // Where the command has moved to, for the outside pass: None before a
+        // `cd`, Some(None) after one it cannot follow.
+        let mut moved: Option<Option<String>> = None;
+        // `Get-ChildItem <dir> -Recurse | Remove-Item`: the directory.
+        let mut listed: Vec<String> = Vec::new();
         for argv in argvs {
             let words: Vec<String> = argv.iter().map(|w| w.replace(['"', '\''], "")).collect();
             let toks: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -206,16 +237,73 @@ impl Scan<'_> {
                 "cd" | "pushd" | "chdir" | "set-location" | "sl"
             ) {
                 cd = true;
+                let dest = toks[1..]
+                    .iter()
+                    .find(|t| !t.starts_with('-') || t.len() == 1);
+                moved = Some(
+                    dest.and_then(|d| self.follow(d, moved.as_ref().and_then(Option::as_deref))),
+                );
                 continue;
             }
-            let Some(r) = removal(&toks) else { continue };
-            for t in r.targets {
-                if let Some(why) = self.target(t, r.recursive, cd, lenient) {
+            let (targets, recursive) = match removal(&toks) {
+                Some(r) if self.outside && r.targets.is_empty() && !listed.is_empty() => {
+                    (std::mem::take(&mut listed), true)
+                }
+                Some(r) => (
+                    r.targets.iter().map(|t| (*t).to_owned()).collect(),
+                    r.recursive,
+                ),
+                None if self.outside => {
+                    listed = Vec::new();
+                    match bulk(&toks) {
+                        Some(Bulk::Targets(t)) => (t, true),
+                        Some(Bulk::Listing(t)) => {
+                            listed = t;
+                            continue;
+                        }
+                        None => continue,
+                    }
+                }
+                None => continue,
+            };
+            // Only recursive changes leave the project's own tree unscathed
+            // in the outside pass; the critical pass has always read all.
+            if self.outside && !recursive {
+                continue;
+            }
+            for t in &targets {
+                let mut at = t.clone();
+                if self.outside
+                    && let Some(dir) = &moved
+                    && !t.starts_with(['/', '\\', '~', '$', '%'])
+                    && !self.env.is_abs(&t.replace('\\', "/"))
+                {
+                    // After a `cd` a relative target is relative to the new
+                    // directory; if that is unknown, the target is not judged.
+                    match dir {
+                        Some(d) => at = format!("{d}/{t}"),
+                        None => continue,
+                    }
+                }
+                if let Some(why) = self.target(&at, recursive, cd, lenient) {
                     return Some(format!("{t} is {why}"));
                 }
             }
         }
         None
+    }
+
+    /// The directory after `cd dest` from `from` (None: the working
+    /// directory), when `dest` is a plain path.
+    fn follow(&self, dest: &str, from: Option<&str>) -> Option<String> {
+        let d = dest.replace('\\', "/");
+        if d.contains(['$', '`', '*', '?', '%']) || d.starts_with('~') || d == "-" {
+            return None;
+        }
+        if self.env.is_abs(&d) || d.starts_with('/') {
+            return Some(self.env.normalize(&d, ""));
+        }
+        Some(self.env.normalize(&d, from.unwrap_or(self.cwd)))
     }
 
     fn target(&self, t: &str, recursive: bool, cd: bool, lenient: bool) -> Option<&'static str> {
@@ -255,7 +343,10 @@ impl Scan<'_> {
             .strip_suffix("/*")
             .or_else(|| t.strip_suffix('/'))
             .unwrap_or(&t);
-        self.path_target(base, cd)
+        self.made.set(true);
+        let why = self.path_target(base, cd);
+        self.made.set(false);
+        why
     }
 
     fn path_target(&self, t: &str, cd: bool) -> Option<&'static str> {
@@ -386,7 +477,95 @@ impl Scan<'_> {
                 return Some("the working or project directory, or one above it");
             }
         }
+        if self.outside && !self.made.get() && !self.inside_or_temp(&at) {
+            return Some("outside the working and project directories");
+        }
         None
+    }
+
+    /// Whether the folded path `at` is below the working or project directory
+    /// or in a temporary directory.
+    fn inside_or_temp(&self, at: &str) -> bool {
+        let below = |d: &str| at == d || at.starts_with(&format!("{d}/"));
+        let norm = |d: &str| {
+            self.env
+                .fold(self.env.normalize(d, "").trim_end_matches('/'))
+        };
+        // `at` has its drive spelled `c:/`; so may a git-bash style directory.
+        let drive = |d: &str| {
+            drive_parts(d, self.env.windows).map(|(l, segs)| {
+                self.env
+                    .fold(format!("{l}:/{}", segs.join("/")).trim_end_matches('/'))
+            })
+        };
+        [self.cwd, self.project]
+            .iter()
+            .filter(|d| !d.is_empty())
+            .any(|d| below(&norm(d)) || drive(&norm(d)).is_some_and(|x| below(&x)))
+            || [
+                "/tmp",
+                "/var/tmp",
+                "/private/tmp",
+                "/private/var/folders",
+                "/var/folders",
+                "/dev/shm",
+            ]
+            .iter()
+            .any(|d| below(d))
+            || at.contains("/appdata/local/temp/")
+            || at.ends_with("/appdata/local/temp")
+    }
+}
+
+/// What a command does in bulk beyond `rm`: its targets, or the directory a
+/// recursive listing reads (`Get-ChildItem`, for a pipe into `Remove-Item`).
+enum Bulk {
+    Targets(Vec<String>),
+    Listing(Vec<String>),
+}
+
+/// `find <dirs> ... -delete`, recursive `chmod`/`chown`/`chgrp`, and a
+/// recursive `Get-ChildItem <dirs>`.
+fn bulk(toks: &[&str]) -> Option<Bulk> {
+    let at = command_start(toks);
+    let name = prog_name(toks.get(at)?, true);
+    let args = &toks[at + 1..];
+    match name.as_str() {
+        "find" if args.contains(&"-delete") => {
+            let dirs = args
+                .iter()
+                .take_while(|a| !a.starts_with(['-', '(', '!']))
+                .map(|a| (*a).to_owned())
+                .collect();
+            Some(Bulk::Targets(dirs))
+        }
+        "chmod" | "chown" | "chgrp" => {
+            let recursive = args.iter().any(|a| {
+                (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('R'))
+                    || (a.len() > 3 && "--recursive".starts_with(a))
+            });
+            // The first plain word is the mode or the owner.
+            let targets: Vec<String> = args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .skip(1)
+                .map(|a| (*a).to_owned())
+                .collect();
+            (recursive && !targets.is_empty()).then_some(Bulk::Targets(targets))
+        }
+        "get-childitem" | "gci" | "dir" | "ls" => {
+            let lower: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
+            let recursive = lower
+                .iter()
+                .any(|a| a.starts_with('-') && a.len() > 1 && "-recurse".starts_with(a.as_str()));
+            let dirs: Vec<String> = args
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(|a| (*a).to_owned())
+                .collect();
+            (recursive && !dirs.is_empty()).then_some(Bulk::Listing(dirs))
+        }
+        _ => None,
     }
 }
 
@@ -414,7 +593,7 @@ mod tests {
     }
 
     fn crit(e: &Host, cmd: &str) -> bool {
-        find(&e.0, e.1, e.2, &[], &[cmd], &[]).is_some()
+        find(&e.0, e.1, e.2, &[], &[cmd], &[], false).is_some()
     }
 
     fn crit_nah(e: &Host, cmd: &str, nah: &[&[&str]]) -> bool {
@@ -422,7 +601,7 @@ mod tests {
             .iter()
             .map(|a| a.iter().map(|s| (*s).to_owned()).collect())
             .collect();
-        find(&e.0, e.1, e.2, &nah, &[cmd], &[]).is_some()
+        find(&e.0, e.1, e.2, &nah, &[cmd], &[], false).is_some()
     }
 
     /// Forms that mean the same on either host.
@@ -655,7 +834,86 @@ mod tests {
     #[test]
     fn the_reason_names_the_target() {
         let u = unix();
-        let why = find(&u.0, u.1, u.2, &[], &["rm -rf /usr"], &[]).unwrap();
+        let why = find(&u.0, u.1, u.2, &[], &["rm -rf /usr"], &[], false).unwrap();
         assert!(why.contains("/usr"), "{why}");
+    }
+
+    fn outside(e: &Host, cmd: &str, exempt: &[String]) -> bool {
+        find(&e.0, e.1, e.2, &[], &[cmd], exempt, true).is_some()
+    }
+
+    #[test]
+    fn a_recursive_change_beyond_the_project_is_outside() {
+        let u = unix();
+        for cmd in [
+            "rm -rf /srv/app/data",
+            "rm -rf /home/u/Documents",
+            "rm -rf /w/other/build",
+            "rm -rf /w/p/../other",
+            "rm -rf ../../other",
+            "find /home/u -type f -delete",
+            "find /srv/app/x -name '*.log' -delete",
+            "chmod -R 777 /srv/app/data",
+            "chown -R nobody /srv/app/data",
+            "chmod -R 000 /home/u/x",
+            "sudo rm -rf /srv/app/x",
+        ] {
+            assert!(outside(&u, cmd, &[]), "{cmd}");
+        }
+        for cmd in [
+            "rm -rf /w/p/build",
+            "rm -rf build",
+            "rm -rf ./dist/x",
+            "rm -rf /tmp/x/y",
+            "rm -rf /var/tmp/x/y",
+            "rm -rf C:/Users/u/AppData/Local/Temp/x",
+            "rm /srv/app/x.log",
+            "find /srv/app -name '*.log'",
+            "find build -delete",
+            "chmod -R 755 build",
+            "chmod 600 /srv/app/x",
+            "ls /srv/app",
+            "Get-ChildItem /srv/app",
+        ] {
+            assert!(!outside(&u, cmd, &[]), "{cmd}");
+        }
+        // What the command or the session made is its own business.
+        assert!(!outside(
+            &u,
+            "rm -rf /srv/app/work1",
+            &["/srv/app/work1".into()]
+        ));
+        assert!(outside(
+            &u,
+            "rm -rf /srv/app/work1 /srv/app/data",
+            &["/srv/app/work1".into()]
+        ));
+        let w = win();
+        assert!(outside(
+            &w,
+            "Remove-Item -Recurse -Force C:\\Users\\u\\Documents",
+            &[]
+        ));
+        assert!(outside(&w, "rd /s /q D:\\data\\x", &[]));
+        assert!(outside(
+            &w,
+            "Get-ChildItem D:/data/x -Recurse | Remove-Item -Force",
+            &[]
+        ));
+        assert!(!outside(
+            &w,
+            "Get-ChildItem D:/data/x | Remove-Item -Force",
+            &[]
+        ));
+        assert!(!outside(&w, "Remove-Item -Recurse -Force C:/w/p/out", &[]));
+        // Another host's or a container's paths, and an interpreter's source.
+        for cmd in [
+            "ssh h 'rm -rf /srv/app/x'",
+            "docker run --rm img sh -c 'cd /work && rm -rf /srv/x'",
+            "kubectl exec p -- sh -c 'rm -rf ~/x'",
+            "python3 - <<'EOF'\nprint('rm -rf /srv/app/x')\nEOF",
+        ] {
+            assert!(!outside(&u, cmd, &[]), "{cmd}");
+        }
     }
 }

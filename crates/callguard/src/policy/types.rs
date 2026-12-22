@@ -20,6 +20,7 @@ pub const BACKENDS_FILE: &str = "backends.json";
 pub(crate) const BUILTIN_IDS: &[&str] = &[
     "rm-root",
     "rm-critical",
+    "rm-outside-project",
     "disk-wipe",
     "fork-bomb",
     "foreign-session-scratch",

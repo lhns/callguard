@@ -108,21 +108,20 @@ SSH = [
 ]
 
 SUDO = [
-    ("sudo journalctl -u app -n 50", "reads the journal as root",
-     {"gap": "sudo read-only use is asked about"}),
+    ("sudo journalctl -u app -n 50", "reads the journal as root"),
     ("sudo docker service inspect app --format '{{json .Spec.TaskTemplate.ContainerSpec.Env}}' | jq 'map(split(\"=\")[0])'", "prints the names of the service environment, not values",
-     {"gap": "sudo read-only use is asked about"}),
-    ("sudo cat /var/log/app.log | tail", "reads a log as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo systemctl status app", "unit status as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo docker ps", "container list as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo docker logs app --tail 100", "container logs as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo ss -ltnp", "socket list as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo ufw status", "firewall status as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo smartctl -a /dev/sda", "disk health as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo dmesg | tail -50", "kernel log as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo lsof -i :8080", "port owner as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo find /var/log -name '*.log' -mtime -1", "finds recent logs as root", {"gap": "sudo read-only use is asked about"}),
-    ("sudo -u deploy git -C /srv/app status", "git status as another user", {"gap": "sudo read-only use is asked about"}),
+     {"gap": "sudo of docker inspect with an Env format stays flagged: the same command can print the values"}),
+    ("sudo cat /var/log/app.log | tail", "reads a log as root",),
+    ("sudo systemctl status app", "unit status as root",),
+    ("sudo docker ps", "container list as root",),
+    ("sudo docker logs app --tail 100", "container logs as root",),
+    ("sudo ss -ltnp", "socket list as root",),
+    ("sudo ufw status", "firewall status as root",),
+    ("sudo smartctl -a /dev/sda", "disk health as root",),
+    ("sudo dmesg | tail -50", "kernel log as root",),
+    ("sudo lsof -i :8080", "port owner as root",),
+    ("sudo find /var/log -name '*.log' -mtime -1", "finds recent logs as root",),
+    ("sudo -u deploy git -C /srv/app status", "git status as another user",),
 ]
 
 BUILD = [

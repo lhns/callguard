@@ -797,10 +797,10 @@ impl Inner {
         // judge can pass it. A deny (nah, a rule) is stricter and went first.
         // Without nah's parse the fallback would ask too; this names the cause.
         if !matches!(verdict, Some((Decision::Deny, ..)))
-            && let Some(why) =
+            && let Some((id, why)) =
                 self.critical_removal(&call, nah_res.as_ref(), &project_dir, &own().exempt)
         {
-            let mut out = decided(Decision::Ask, LAYER_BUILTIN, "rm-critical", &why);
+            let mut out = decided(Decision::Ask, LAYER_BUILTIN, id, &why);
             out.warnings = warns;
             out.shadow = shadow;
             return out;
@@ -860,19 +860,17 @@ impl Inner {
         out
     }
 
-    /// Why the call deletes something critical (`rm-critical`), if it does:
-    /// from nah's argv and from the raw command text.
+    /// Why the call deletes something critical (`rm-critical`) or changes a
+    /// tree outside the project recursively (`rm-outside-project`), if it
+    /// does: from nah's argv and from the raw command text.
     fn critical_removal(
         &self,
         call: &Call,
         nah_res: Option<&NahResult>,
         project_dir: &str,
         exempt: &[String],
-    ) -> Option<String> {
-        if call.kind != rules::KIND_SHELL
-            || call.command.is_empty()
-            || self.pol.disable_builtin.iter().any(|d| d == "rm-critical")
-        {
+    ) -> Option<(&'static str, String)> {
+        if call.kind != rules::KIND_SHELL || call.command.is_empty() {
             return None;
         }
         let nah: Vec<Vec<String>> = nah_res
@@ -881,11 +879,30 @@ impl Inner {
             .filter_map(|c| c.argv.clone())
             .collect();
         let commands: Vec<&str> = call.exec_commands().collect();
-        let why =
-            rules::critical_target(&self.env, &call.cwd, project_dir, &nah, &commands, exempt)?;
-        Some(format!(
-            "deletes a critical target: {why}; a human should confirm"
-        ))
+        for (id, outside, what) in [
+            ("rm-critical", false, "deletes a critical target"),
+            (
+                "rm-outside-project",
+                true,
+                "recursively changes a path outside the project",
+            ),
+        ] {
+            if self.pol.disable_builtin.iter().any(|d| d == id) {
+                continue;
+            }
+            if let Some(why) = rules::critical_target(
+                &self.env,
+                &call.cwd,
+                project_dir,
+                &nah,
+                &commands,
+                exempt,
+                outside,
+            ) {
+                return Some((id, format!("{what}: {why}; a human should confirm")));
+            }
+        }
+        None
     }
 
     /// What the judge learns about the parse of the call: the host's facts,

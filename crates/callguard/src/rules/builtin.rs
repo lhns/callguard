@@ -66,9 +66,11 @@ static PROTECTED_WRITE: LazyLock<Regex> = LazyLock::new(|| {
 /// the backends file and the binary. Writes to them are denied, reads are not
 /// (the backends file's read ask is `self-protect-read`).
 static INSTALL_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-    builtin_regex(
+    builtin_regex(concat!(
         r"(?i)callguard/(?:bin(?:/|\b)|policy[\w.\-]*\.json(?:$|[^\w.\-])|backends\.json|callguard(?:\.prev)?\.exe)",
-    )
+        // The binary where an install puts it on the path.
+        r"|/(?:usr/(?:local/)?|opt/|\.local/|\.cargo/|home/[^/\s]+/\.local/)?bin/callguard(?:\.exe)?(?:$|[^\w.\-/])"
+    ))
 });
 
 /// The names of whole-disk and partition block devices.
@@ -217,10 +219,9 @@ pub(crate) struct Removal<'a> {
     pub targets: Vec<&'a str>,
 }
 
-/// The deletion command `toks` runs (`rm`, `rmdir`, `Remove-Item`, ...) after
-/// wrappers such as sudo, timeout or `sh -c` and `VAR=value` prefixes, if it is
-/// one.
-pub(crate) fn removal<'a>(toks: &[&'a str]) -> Option<Removal<'a>> {
+/// The index of the command `toks` runs, after wrappers such as sudo, timeout
+/// or `sh -c` and `VAR=value` prefixes.
+pub(crate) fn command_start(toks: &[&str]) -> usize {
     let mut i = 0;
     while i < toks.len() {
         let name = prog_name(toks[i], true);
@@ -243,6 +244,14 @@ pub(crate) fn removal<'a>(toks: &[&'a str]) -> Option<Removal<'a>> {
         }
         break;
     }
+    i
+}
+
+/// The deletion command `toks` runs (`rm`, `rmdir`, `Remove-Item`, ...) after
+/// wrappers such as sudo, timeout or `sh -c` and `VAR=value` prefixes, if it is
+/// one.
+pub(crate) fn removal<'a>(toks: &[&'a str]) -> Option<Removal<'a>> {
+    let i = command_start(toks);
     let name = prog_name(toks.get(i)?, true);
     if !REMOVERS.contains(&name.as_str()) {
         return None;

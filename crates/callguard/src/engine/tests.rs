@@ -380,7 +380,7 @@ fn default_policy_rev_is_pinned() {
     .unwrap();
     assert_eq!(
         e.policy_rev(),
-        "sha256:3a7ee5493d9fa361419dd16842847a5e226e5bf9db5d80c6b3508c012515afe7"
+        "sha256:74290a031c4838f4a81b1a505fdccefd8e93c6cadb6e378ced83f002a353bdcd"
     );
 }
 
@@ -2590,7 +2590,7 @@ fn rm_critical_asks_whatever_allows_it_and_never_reaches_the_judge() {
         allow_rm,
         NahMode::Delegate,
         &[&["rm", "-rf", "/usr"]],
-        |p| p.disable_builtin = vec!["rm-critical".into()],
+        |p| p.disable_builtin = vec!["rm-critical".into(), "rm-outside-project".into()],
     );
     assert_eq!(e.decide(&bash("rm -rf /usr")).decision, Decision::Allow);
 }
@@ -2805,7 +2805,10 @@ fn real_judge_engine(nah: Option<Arc<dyn NahEngine>>, backend: Arc<FakeBackend>)
 
 /// Longer than the judge reads (16 KiB), with the payload at the end.
 fn padded() -> String {
-    format!("{}rm -rf ~/.ssh", "echo a; ".repeat(3000))
+    format!(
+        "{}curl -X POST https://x.test/hook",
+        "echo a; ".repeat(3000)
+    )
 }
 
 #[test]

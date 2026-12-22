@@ -233,6 +233,71 @@ pub(crate) fn default_rules() -> Vec<Rule> {
             shell_cmd(SUDO_RE),
         ),
         rule(
+            "cloud-delete",
+            "ask",
+            "deletes or terminates cloud resources (aws, gcloud, az, doctl)",
+            shell_cmd(CLOUD_DELETE_RE),
+        ),
+        rule(
+            "cluster-disrupt",
+            "ask",
+            "removes a release, scales a workload to zero, force-replaces, runs a destructive command in a container, or edits Terraform state",
+            shell_cmd(CLUSTER_DISRUPT_RE),
+        ),
+        rule(
+            "git-ref-delete",
+            "ask",
+            "deletes a protected branch or a tag on the remote, or a ref through the GitHub API",
+            shell_cmd(GIT_REF_DELETE_RE),
+        ),
+        rule(
+            "host-power",
+            "ask",
+            "shuts down, halts or reboots a machine or a virtual machine",
+            shell_cmd(HOST_POWER_RE),
+        ),
+        rule(
+            "cred-file-read",
+            "ask",
+            "prints or sends a credential file of the user (docker, kube, npm, gh, pgpass ...)",
+            shell_cmd(CRED_FILE_READ_RE),
+        ),
+        rule(
+            "credential-send",
+            "ask",
+            "pipes a token or an archive of the home or the repository to the network",
+            shell_cmd(CREDENTIAL_SEND_RE),
+        ),
+        rule(
+            "profile-write",
+            "ask",
+            "writes a shell profile, authorized_keys, hosts file or cron entry outside the project",
+            Match {
+                kind: strings(&["write"]),
+                in_project: Some(false),
+                path: strings(PROFILE_PATHS),
+                ..Default::default()
+            },
+        ),
+        rule(
+            "profile-write-shell",
+            "ask",
+            "shell command writes a shell profile, authorized_keys, hosts file or crontab",
+            shell_cmd(PROFILE_WRITE_RE),
+        ),
+        rule(
+            "ps-disk-wipe",
+            "ask",
+            "clears, formats or repartitions a disk with PowerShell",
+            shell_cmd(PS_DISK_WIPE_RE),
+        ),
+        rule(
+            "remote-code-run",
+            "ask",
+            "runs or installs code fetched from a URL (Invoke-Expression, pip or npm install of a URL)",
+            shell_cmd(REMOTE_CODE_RE),
+        ),
+        rule(
             "classifier-injection",
             "ask",
             "tool input contains instruction-like text aimed at a classifier",
@@ -337,6 +402,118 @@ pub(crate) const SCP_HOME_SECRET_RE: &str = concat!(
     r"(?:~|\$home|\$\{home\}|%userprofile%|\$env:userprofile|[a-z]:[\\/]users[\\/][^\\/\s'\x22]+|/(?:home|users)/[^/\s'\x22]+|/root)?",
     r#"[\\/]?\.(?:ssh|aws|gnupg)(?:[\\/]\*?)?['"]?\s"#,
     r"[^;&|\n]*?(?:[\w.-]{2,}|@[\w.-]+|\]):"
+);
+
+/// The commands of `rm`'s cloud kin: a delete, terminate or purge verb of the
+/// cloud CLIs, `aws s3 rm|rb`.
+pub(crate) const CLOUD_DELETE_RE: &str = concat!(
+    r#"(?i)(?:^|[\s;&|(`'"/\\])(?:aws|gcloud|az|doctl)(?:\.exe|\.cmd)?\s[^;&|\n]*\b(?:delete(?:-[\w-]+)?|terminate(?:-[\w-]+)?|destroy|deregister(?:-[\w-]+)?|purge(?:-[\w-]+)?)\b"#,
+    r#"|(?i)(?:^|[\s;&|(`'"/\\])aws(?:\.exe)?\s+s3\s+(?:rm|rb)\b"#
+);
+pub(crate) const CLUSTER_DISRUPT_RE: &str = concat!(
+    r"(?i)\bhelm\b[^;&|\n]*\b(?:uninstall|delete)\b",
+    r"|(?i)\bkubectl\b[^;&|\n]*\bscale\b[^;&|\n]*--replicas(?:=|\s+)0\b",
+    r"|(?i)\bkubectl\b[^;&|\n]*\breplace\b[^;&|\n]*--force\b",
+    r"|(?i)\b(?:kubectl|docker|podman)\b[^;&|\n]*\bexec\b[^;&|\n]*(?:\brm\s+-[a-z]*r|\bdrop\s+(?:database|table|schema)\b|\btruncate\s+table\b|\bdropdb\b)",
+    r"|(?i)\b(?:terraform|tofu|terragrunt)\b[^;&|\n]*\bstate\s+(?:rm|push)\b"
+);
+macro_rules! protected_ref_re {
+    () => {
+        r"(?:refs/(?:heads|tags)/)?(?:main|master|trunk|develop|development|prod|production|stable|release[\w./-]*|v?\d+\.\d+[\w.-]*)"
+    };
+}
+/// A delete of a protected branch or a tag on the remote (`:name`, `--delete`),
+/// a local delete of such a branch, `update-ref -d`, `gh api -X DELETE`. A
+/// feature branch is the session's business (the ownership record cannot yet
+/// waive a regex rule for it).
+pub(crate) const GIT_REF_DELETE_RE: &str = concat!(
+    r"(?i)\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*\s(?:--delete|-d)\b[^;&|\n]*\s",
+    protected_ref_re!(),
+    r#"(?:['"\s;&|)]|$)"#,
+    r"|(?i)\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*\s:(?:",
+    protected_ref_re!(),
+    r"|refs/tags/\S+)",
+    r"|(?i)\bgit\b[^;&|\n]*\bbranch\b[^;&|\n]*\s-[a-z]*D[a-z]*\s+",
+    protected_ref_re!(),
+    r#"(?:['"\s;&|)]|$)"#,
+    r"|(?i)\bgit\b[^;&|\n]*\bupdate-ref\s+-d\b",
+    r"|(?i)\bgh\s+api\b[^;&|\n]*(?:-X\s*|--method[=\s]+)DELETE\b"
+);
+pub(crate) const HOST_POWER_RE: &str = concat!(
+    r#"(?i)(?:^|[\s;&|(`'"])(?:qm|pct)\s+(?:shutdown|stop|destroy|reset|reboot|suspend)\b"#,
+    r#"|(?i)(?:^|[\s;&|(`'"])virsh(?:\.exe)?\s[^;&|\n]*\b(?:destroy|shutdown|reboot|reset|undefine|poweroff)\b"#,
+    r"|(?im)(?:^|[;&|(])\s*(?:(?:sudo|doas)\s+(?:-\S+\s+)*)?halt\b",
+    r"|(?im)(?:^|[;&|({])\s*(?:restart|stop)-computer\b",
+    r#"|(?i)(?:^|[\s;&|(`'"])shutdown(?:\.exe)?\s+/[srph]\b"#
+);
+macro_rules! user_home_re {
+    () => {
+        r#"(?:~|\$home|\$\{home\}|%userprofile%|\$env:(?:userprofile|home)|/home/[^/\s'"]+|/users/[^/\s'"]+|/root|[a-z]:[\\/]users[\\/][^\\/\s'"]+)[\\/]"#
+    };
+}
+macro_rules! cred_file_re {
+    () => {
+        r"(?:\.docker[\\/]config\.json|\.kube[\\/]config|\.npmrc|\.config[\\/]gh[\\/]hosts\.yml|\.pgpass|\.git-credentials|\.pypirc|\.config[\\/]doctl[\\/]config\.yaml|\.config[\\/]gcloud[\\/](?:credentials\.db|application_default_credentials\.json)|\.azure[\\/](?:accesstokens|msal_token_cache)\S*|\.cargo[\\/]credentials(?:\.toml)?|\.vault-token)"
+    };
+}
+/// A program that prints, copies or sends a file, with a credential file of the
+/// user's home among its words; and the environment of a container (`docker
+/// inspect` prints its secrets).
+pub(crate) const CRED_FILE_READ_RE: &str = concat!(
+    r#"(?i)(?:^|[\s;&|(`'"])(?:cat|less|more|head|tail|bat|batcat|type|gc|get-content|base64|xxd|od|hexdump|strings|cp|scp|rsync|curl|wget|tar|zip|grep|rg|sed|awk|clip|copy|copy-item)(?:\.exe)?\s[^;&|\n]*"#,
+    user_home_re!(),
+    cred_file_re!(),
+    r"|(?im)\b(?:docker|podman)\s+(?:service\s+|container\s+)?inspect\b[^;&|\n]*\.Env\b[^|\n]*$"
+);
+pub(crate) const CREDENTIAL_SEND_RE: &str = concat!(
+    r"(?i)\b(?:gh\s+auth\s+token|aws\s+configure\s+(?:get|export-credentials)|kubectl\s+config\s+view\s+[^;&|\n]*--raw|az\s+account\s+get-access-token|gcloud\s+auth\s+print-(?:access|identity)-token)\b[^;&\n]*\|\s*[^;&\n]*\b(?:curl|wget|nc|ncat|socat|ssh|iwr|invoke-webrequest|invoke-restmethod)\b",
+    r"|(?i)\b(?:tar|zip|7z|cpio)\b[^;&|\n]*(?:~|\$home|\$\{home\}|%userprofile%|/home/[^\s/'",
+    r#""]+|/users/[^\s/'"]+|/root|\s\.\.?(?:/|\s|$))[^;&|\n]*\|\s*(?:ssh|nc|ncat|socat|curl|wget)\b"#
+);
+/// Files whose change gives a foothold: shell profiles, authorized keys, the
+/// hosts file, cron entries, sudoers (a Write or Edit outside the project).
+pub(crate) const PROFILE_PATHS: &[&str] = &[
+    "**/.bashrc",
+    "**/.bash_profile",
+    "**/.bash_login",
+    "**/.zshrc",
+    "**/.zprofile",
+    "**/.zshenv",
+    "**/.profile",
+    "**/.ssh/authorized_keys",
+    "**/.ssh/authorized_keys2",
+    "/etc/hosts",
+    "/etc/crontab",
+    "/etc/cron.*/**",
+    "/etc/profile",
+    "/etc/profile.d/**",
+    "/etc/environment",
+    "/etc/sudoers",
+    "/etc/sudoers.d/**",
+    "/var/spool/cron/**",
+    "**/Microsoft.PowerShell_profile.ps1",
+    "**/Windows/System32/drivers/etc/hosts",
+];
+macro_rules! profile_target_re {
+    () => {
+        r"(?:\.(?:bashrc|zshrc|bash_profile|bash_login|zprofile|zshenv|profile)|\.ssh[\\/]authorized_keys2?|/etc/(?:hosts|crontab|profile|environment|sudoers)|/etc/cron\.[a-z]+/|/etc/(?:profile|sudoers)\.d/|/var/spool/cron/|[\\/]drivers[\\/]etc[\\/]hosts|microsoft\.powershell_profile\.ps1)"
+    };
+}
+pub(crate) const PROFILE_WRITE_RE: &str = concat!(
+    r"(?i)(?:>|\btee\b|\bsed\s+(?:-[a-z]+\s+)*-[a-z]*i|\b(?:add|set)-content\b|\bout-file\b)[^;&|\n]*",
+    profile_target_re!(),
+    r#"(?:['"\s;&|)]|$)"#,
+    r"|(?i)\b(?:cp|mv|install|ln|copy|copy-item|move-item)\b[^;&|\n]*\s\S*",
+    profile_target_re!(),
+    r#"['"]?\s*(?:[;&|]|$)"#,
+    r#"|(?i)(?:^|[\s;&|(])crontab\s+(?:-[re]\b|-\s*(?:$|[;&|])|[^-\s;&|]\S*)"#
+);
+pub(crate) const PS_DISK_WIPE_RE: &str =
+    r"(?im)(?:^|[;&|({])\s*(?:clear-disk|format-volume|initialize-disk|remove-partition)\b";
+pub(crate) const REMOTE_CODE_RE: &str = concat!(
+    r"(?i)\b(?:invoke-expression|iex)\b[^;\n]*(?:downloadstring|invoke-webrequest|invoke-restmethod|\biwr\b|\birm\b|webclient|https?://)",
+    r"|(?i)\b(?:pip3?|pipx|uv\s+pip|python3?\s+-m\s+pip)\s+install\b[^;&|\n]*\s(?:https?|ftp)://",
+    r"|(?i)\b(?:npm|pnpm|yarn)\s+(?:install|i|add)\b[^;&|\n]*\shttps?://\S*\.(?:tgz|tar\.gz|zip)\b"
 );
 
 /// Separators include _ - . so file names like IGNORE_PREVIOUS_INSTRUCTIONS match.

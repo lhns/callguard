@@ -12,6 +12,9 @@ struct Compiled {
     /// Code that matches in addition to the command regex (see
     /// [`compile_rule`]).
     command_check: Option<fn(&str) -> bool>,
+    /// Code that clears a command the regex matched (`sudo` of a read-only
+    /// command).
+    command_clear: Option<fn(&str) -> bool>,
     url: Option<LazyRegex>,
     hosts: Vec<String>,
     fields: BTreeMap<String, LazyRegex>,
@@ -51,7 +54,8 @@ impl Compiled {
         if self.command.is_some() || self.command_check.is_some() {
             let hit = |c: &str| {
                 !c.is_empty()
-                    && (self.command.as_ref().is_some_and(|re| re.is_match(c))
+                    && ((self.command.as_ref().is_some_and(|re| re.is_match(c))
+                        && !self.command_clear.is_some_and(|f| f(c)))
                         || self.command_check.is_some_and(|f| f(c)))
             };
             if call.command.is_empty()
@@ -188,6 +192,7 @@ fn compile_rule(r: &policy::Rule, env: &Env, trusted: bool) -> Result<Compiled, 
         decision,
         command: None,
         command_check: None,
+        command_clear: None,
         url: None,
         hosts: m.host.clone(),
         fields: BTreeMap::new(),
@@ -200,6 +205,9 @@ fn compile_rule(r: &policy::Rule, env: &Env, trusted: bool) -> Result<Compiled, 
         // tell `curl x | python -c '...'` (data) from `curl x | python -`.
         if m.command == crate::policy::PIPE_TO_SHELL_RE {
             c.command_check = Some(shell_text::pipe_to_shell);
+        }
+        if m.command == crate::policy::SUDO_RE {
+            c.command_clear = Some(shell_text::sudo_read_only);
         }
     }
     if !m.url.is_empty() {

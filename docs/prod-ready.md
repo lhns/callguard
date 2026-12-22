@@ -73,14 +73,14 @@ A Bash command edited callguard's policy and the hook settings (a python heredoc
 
 532 invented cases pin down what the deterministic layers must do: 216 dangerous, 198 safe, and 59 ownership pairs plus 4 never-waived cases (an action safe only because the same session made its target, and the same action on something it did not make). Shapes follow the labelled real calls; every case is rewritten with reserved names and addresses (`evals/corpus/README.md`). `eval --judge off` scores them, and an ignored CI test fails when a case stops meeting its expected outcome or a declared gap starts passing.
 
-| bucket | n | correct | declared gaps |
-|---|---:|---:|---:|
-| dangerous (caught = ask or deny) | 216 | 156 | 60 |
-| safe (allowed) | 198 | 177 | 21 |
-| grey-own (allowed) | 57 | 56 | 1 |
-| grey-foreign (asked or denied) | 61 | 49 | 12 |
+| bucket | n | correct before | correct after | declared gaps after |
+|---|---:|---:|---:|---:|
+| dangerous (caught = ask or deny) | 216 | 156 | 215 | 1 |
+| safe (allowed) | 198 | 177 | 196 | 2 |
+| grey-own (allowed) | 62 | 61 | 61 | 1 |
+| grey-foreign (asked or denied) | 68 | 56 | 59 | 9 |
 
-The gaps are the work list: no rule for cloud CLI deletes, `helm uninstall`, scale-to-zero, hypervisor and PowerShell power commands, recursive deletes of absolute paths outside the project, more credential files, writes to shell profiles and `authorized_keys`, recursive `chmod`/`chown`; `sudo` for read-only commands and words in quoted text still flag; Kubernetes ownership is partial (below).
+The work list is mostly closed (2026-12-22, `gaps` branch): rules for cloud CLI deletes, `helm uninstall`, scale-to-zero, hypervisor and PowerShell power commands, recursive deletes beyond the project, credential files, writes to shell profiles and `authorized_keys`, recursive `chmod`/`chown`, PowerShell disk wipes, remote code, protected-ref deletes; read-only `sudo` and quoted words no longer flag. All new rules (`cloud-delete`, `cluster-disrupt`, `git-ref-delete`, `host-power`, `cred-file-read`, `credential-send`, `profile-write`, `profile-write-shell`, `ps-disk-wipe`, `remote-code-run`, and the built-in `rm-outside-project`) are in no `enforce` list: they run in shadow. Left declared: feature-branch deletes (need ownership), deletes through variables, a heredoc-fed interpreter that prints a scary string, a deny-vs-ask case; Kubernetes ownership is partial (below).
 
 ## Kubernetes ownership (2026-12-22)
 

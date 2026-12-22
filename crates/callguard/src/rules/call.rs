@@ -373,7 +373,7 @@ impl Call {
                 let stripped: Vec<String> = c
                     .raw_commands
                     .iter()
-                    .map(|r| shell_text::executed(r))
+                    .map(|r| shell_text::without_text_args(&shell_text::executed(r)))
                     .collect();
                 let all = stripped.join("\n");
                 c.exec_command = join_continuations(&all, " ");
