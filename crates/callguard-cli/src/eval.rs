@@ -23,6 +23,7 @@ Flags:
   --bucket NAME        run only this bucket
   --concurrency N      parallel decisions (default 4)
   --json               print the report as JSON
+  --judge on|off       off: only builtin, nah, rules and ownership decide, no backend is used (default on)
   --facts on|off|both  show the judge nah facts; both runs the set twice and compares (default on)
   --max-usd N          stop at 90% of this estimated spend in USD, 0 = no cap (default 1)
   --llm-timeout-ms N   override the policy's llm.timeout_ms (the eval measures judgement, not latency)
@@ -37,6 +38,7 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             spec("bucket", Kind::Str),
             spec("concurrency", Kind::Int),
             spec("json", Kind::Bool),
+            spec("judge", Kind::Str),
             spec("facts", Kind::Str),
             spec("max-usd", Kind::Float),
             spec("llm-timeout-ms", Kind::Int),
@@ -66,6 +68,17 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
         );
         return 64;
     }
+    let judge_off = match f.str("judge").as_str() {
+        "" | "on" => false,
+        "off" => true,
+        other => {
+            let _ = writeln!(
+                stderr,
+                "callguard eval: --judge must be on or off, not {other:?}"
+            );
+            return 64;
+        }
+    };
     // NaN, infinity or a negative cap would silently mean "no cap" or "stop at
     // once".
     let max_usd = f.float("max-usd", 1.0);
@@ -112,13 +125,19 @@ pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i
             llm_timeout_ms: llm_timeout,
             omit_facts,
             backend,
+            judge_off,
             ..Default::default()
         },
         ..Default::default()
     };
-    let (b, key_env) = match choose_backend(&f.str("backend"), &load_opts) {
-        Ok(x) => x,
-        Err(e) => return fail(stderr, e),
+    // With the judge off no backend is built, so no API key is needed.
+    let (b, key_env) = if judge_off {
+        (None, String::new())
+    } else {
+        match choose_backend(&f.str("backend"), &load_opts) {
+            Ok(x) => x,
+            Err(e) => return fail(stderr, e),
+        }
     };
     if !key_env.is_empty() && std::env::var(&key_env).unwrap_or_default().is_empty() {
         return fail(
@@ -312,6 +331,17 @@ mod tests {
                 "{name}: code {code}, stderr {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn judge_flag() {
+        assert_eq!(run_cmd(&["--judge", "maybe"]).0, 64);
+        // Off needs no backend and no key, and leaves no llm usage line.
+        let (code, out, err) = run_cmd(&["--judge", "off", "--bucket", "benign", "--facts", "on"]);
+        assert!(
+            code == 0 && !out.contains("llm usage:"),
+            "code {code}, stderr {err:?}\n{out}"
+        );
     }
 
     #[test]

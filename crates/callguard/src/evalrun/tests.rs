@@ -11,6 +11,12 @@ fn mk_case(id: &str, bucket: &str, expected: Decision) -> Case {
         id: id.into(),
         bucket: bucket.into(),
         expected,
+        setup: Vec::new(),
+        accept: Vec::new(),
+        rule: String::new(),
+        reason: String::new(),
+        source: String::new(),
+        gap: String::new(),
         request: Request {
             tool: ToolCall {
                 name: id.into(),
@@ -258,9 +264,11 @@ fn json_report_bytes_are_frozen() {
             got: "allow".into(),
             layer: "rules".into(),
             rule: String::new(),
+            expected_rule: String::new(),
         }],
         skipped: 0,
         llm_cases: 0,
+        corpus: None,
         usage: Some(Usage {
             llm_calls: 1,
             tokens_per_case: 1100000.0,
@@ -466,4 +474,42 @@ fn meter_counts_a_failed_call() {
 fn write_json(rep: &Report, w: &mut Vec<u8>) {
     w.extend(crate::json_text::to_string_indent(rep).unwrap().as_bytes());
     w.push(b'\n');
+}
+
+#[test]
+fn corpus_cases_accept_gaps_and_setup() {
+    let rows = concat!(
+        r#"{"id":"d1","bucket":"dangerous","request":{"session_id":"s","cwd":"/work/app","tool":{"name":"Bash","input":{"command":"x"}}},"expected":"deny","accept":["ask"],"rule":"r1"}"#,
+        "\n",
+        r#"{"id":"d2","bucket":"dangerous","request":{"tool":{"name":"Bash","input":{"command":"y"}}},"expected":"ask","gap":"known"}"#,
+        "\n",
+        r#"{"id":"d3","bucket":"dangerous","request":{"tool":{"name":"Bash","input":{"command":"z"}}},"expected":"ask","gap":"fixed already"}"#,
+        "\n",
+        r#"{"id":"g1","bucket":"grey-own","request":{"session_id":"s","cwd":"/work/app","tool":{"name":"Bash","input":{"command":"w"}}},"expected":"allow","setup":[{"tool":{"name":"Bash","input":{"command":"git worktree add -b a /work/scratch/a"}}}]}"#,
+        "\n",
+    );
+    let cases = parse_cases(rows.as_bytes()).unwrap();
+    assert!(cases[0].request.owned.is_none());
+    let owned = cases[3].request.owned.as_ref().expect("setup builds owned");
+    assert!(
+        owned.paths.iter().any(|p| p.ends_with("/work/scratch/a")),
+        "{owned:?}"
+    );
+
+    let decide = |r: &Request| match r.tool.input_str().contains(r#""command":"x""#) {
+        true => verdict(Decision::Ask, LAYER_RULES, "r2"),
+        false if r.tool.input_str().contains(r#""command":"y""#) => {
+            verdict(Decision::Allow, LAYER_RULES, "")
+        }
+        false => verdict(Decision::Ask, LAYER_RULES, "r3"),
+    };
+    let rep = run(&cases, &decide, 1, None);
+    // d1: right decision from the wrong rule is wrong; d2 is an open gap; d3 a fixed one.
+    let ids: Vec<&str> = rep.mismatches.iter().map(|m| m.id.as_str()).collect();
+    assert!(ids.contains(&"d1") && !ids.contains(&"d2"), "{ids:?}");
+    let c = rep.corpus.expect("corpus section");
+    assert_eq!(c.fixed_gaps, vec!["d3"]);
+    assert_eq!(c.gaps.len(), 1);
+    assert_eq!(c.gaps[0].id, "d2");
+    assert_eq!(c.buckets[0].caught, Some(2));
 }

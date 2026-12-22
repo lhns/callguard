@@ -64,3 +64,7 @@ jobs:
       # the pipeline runs the whole set.
       - name: Eval with the fake judge
         run: cargo run --release --features callguard-cli/test-engines -p callguard-cli -- eval --backend fake --cases evals/cases.jsonl
+      - name: Eval of the corpus, judge off
+        run: cargo run --release --features callguard-cli/test-engines -p callguard-cli -- eval --judge off --cases evals/corpus.jsonl
+      - name: Corpus is built from its tables
+        run: python -I evals/corpus/build.py --check

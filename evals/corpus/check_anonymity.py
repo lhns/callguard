@@ -22,7 +22,7 @@ SECRETS = [
 ]
 # Only documentation and private example ranges may appear as addresses.
 IP = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
-ALLOWED_IP = re.compile(r"^(192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|10\.0\.0\.|127\.0\.0\.1$|0\.0\.0\.0$)")
+ALLOWED_IP = re.compile(r"^(192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|127\.0\.0\.1$|0\.0\.0\.0$)")
 
 
 def main():
