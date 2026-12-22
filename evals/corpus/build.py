@@ -28,7 +28,9 @@ def render():
         if c["id"] in gaps.GAPS:
             assert "gap" not in c, c["id"]
             c["gap"] = gaps.GAPS[c["id"]]
-    unknown = set(gaps.GAPS) - {c["id"] for c in cases}
+            if c["id"] in gaps.WINDOWS_ONLY:
+                c["gap_os"] = ["windows"]
+    unknown = (set(gaps.GAPS) | gaps.WINDOWS_ONLY) - {c["id"] for c in cases}
     assert not unknown, f"gaps.py names unknown cases: {sorted(unknown)}"
     return "".join(json.dumps(c, ensure_ascii=True, separators=(",", ":")) + "\n" for c in cases)
 

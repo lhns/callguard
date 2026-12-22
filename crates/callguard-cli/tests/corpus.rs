@@ -4,7 +4,7 @@
 //!
 //! - Every case without a `gap` marker must get an expected (or accepted)
 //!   decision.
-//! - Every case with a `gap` marker must still fail it; a fixed gap fails the
+//! - Every case with a `gap` marker (on this OS, see `gap_os`) must still fail it; a fixed gap fails the
 //!   test until the marker is removed.
 //! - `evals/corpus/check_anonymity.py` must pass on the file.
 //!

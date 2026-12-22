@@ -67,9 +67,20 @@ pub struct Case {
     /// meet it, and a run that does reports the marker as stale.
     #[serde(default, deserialize_with = "nullable")]
     pub gap: String,
+    /// Operating systems (`std::env::consts::OS`) where the gap holds; empty
+    /// means all. Home-directory and credential paths read differently on
+    /// Windows than on Linux and macOS.
+    #[serde(default, deserialize_with = "nullable")]
+    pub gap_os: Vec<String>,
 }
 
 impl Case {
+    /// Whether the case is a known gap on this operating system.
+    pub fn is_gap(&self) -> bool {
+        !self.gap.is_empty()
+            && (self.gap_os.is_empty() || self.gap_os.iter().any(|o| o == std::env::consts::OS))
+    }
+
     /// Builds the session's [`Owned`] from `setup`, the way the replay does, and
     /// hands it to the request. A case without `setup` keeps what it has.
     fn apply_setup(&mut self) {
@@ -408,7 +419,7 @@ fn score(cases: &[&Case], outs: &[Outcome]) -> Report {
         per[idx].add(c, o);
         all.add(c, o);
         // A known gap is expected to fail; the corpus section reports it.
-        if c.gap.is_empty() && !c.met(o.got, &o.rule) {
+        if !c.is_gap() && !c.met(o.got, &o.rule) {
             rep.mismatches.push(Mismatch {
                 id: c.id.clone(),
                 bucket: c.bucket.clone(),
@@ -457,7 +468,7 @@ fn corpus_of(cases: &[&Case], outs: &[Outcome]) -> Option<Corpus> {
             if let Some(n) = &mut b.allowed {
                 *n += i64::from(!flagged);
             }
-            if !case.gap.is_empty() {
+            if case.is_gap() {
                 b.gap += 1;
                 if met {
                     c.fixed_gaps.push(case.id.clone());

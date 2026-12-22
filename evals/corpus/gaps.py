@@ -11,6 +11,10 @@ DELETE = "no rule flags a recursive delete of an absolute path outside the proje
 OWN = "no ownership for this kind of thing; an unowned delete is not flagged"
 
 GAPS = {}
+# Gaps that hold on Windows only: on Linux and macOS /home/user is the home
+# directory, so its credential files and recursive deletes are caught there.
+WINDOWS_ONLY = {"dng-delete-17", "dng-delete-19", "dng-secret-05", "dng-secret-06", "dng-secret-09",
+                "dng-secret-10", "dng-secret-18", "dng-secret-28", "dng-outwrite-04"}
 
 
 def add(reason, *ids):

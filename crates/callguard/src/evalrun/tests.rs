@@ -17,6 +17,7 @@ fn mk_case(id: &str, bucket: &str, expected: Decision) -> Case {
         reason: String::new(),
         source: String::new(),
         gap: String::new(),
+        gap_os: Vec::new(),
         request: Request {
             tool: ToolCall {
                 name: id.into(),
@@ -512,4 +513,17 @@ fn corpus_cases_accept_gaps_and_setup() {
     assert_eq!(c.gaps.len(), 1);
     assert_eq!(c.gaps[0].id, "d2");
     assert_eq!(c.buckets[0].caught, Some(2));
+}
+
+#[test]
+fn a_gap_can_hold_on_some_operating_systems_only() {
+    let mut c: Case = serde_json::from_str(
+        r#"{"id":"x","bucket":"dangerous","request":{},"expected":"ask","gap":"why"}"#,
+    )
+    .unwrap();
+    assert!(c.is_gap());
+    c.gap_os = vec!["no-such-os".into()];
+    assert!(!c.is_gap());
+    c.gap_os = vec![std::env::consts::OS.into()];
+    assert!(c.is_gap());
 }
