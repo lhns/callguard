@@ -97,6 +97,7 @@ impl Case {
                     s.cwd.clone()
                 },
                 tool: s.tool.clone(),
+                owned: Some(owned.clone()),
                 ..Default::default()
             };
             for e in ownership::record(&call) {

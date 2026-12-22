@@ -34,10 +34,16 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::policy::{GIT_DISCARD_RE, GIT_FORCE_PUSH_RE};
+use crate::policy::{
+    GIT_DISCARD_RE, GIT_FORCE_PUSH_RE, INFRA_DESTROY_RE, SSH_REMOTE_DESTRUCTIVE_RE,
+};
 use crate::rules::shell_text::{self, Stage, Tok, Word};
 use crate::rules::{Env, KIND_SHELL, KIND_WRITE, builtin_regex, kind_of, removal};
 use crate::schema::Request;
+
+pub mod k8s;
+
+use k8s::{Item, Key};
 
 /// The directory name self-protection looks for.
 pub(crate) const DIR_NAME: &str = "sessions";
@@ -53,6 +59,10 @@ pub struct Owned {
     pub paths: Vec<String>,
     pub branches: Vec<(String, String)>,
     pub repos: Vec<(String, String)>,
+    /// Kubernetes resources the session created.
+    pub k8s: Vec<Key>,
+    /// Manifests the session wrote with the Write tool, by path.
+    pub manifests: Vec<(String, Vec<Item>)>,
 }
 
 /// One thing a call made; a line of the session file.
@@ -62,6 +72,8 @@ pub enum Entry {
     Path { p: String },
     Branch { repo: String, b: String },
     Repo { p: String, repo: String },
+    K8s(Key),
+    Manifest { p: String, items: Vec<Item> },
 }
 
 impl Owned {
@@ -80,12 +92,21 @@ impl Owned {
                     self.repos.push(x);
                 }
             }
-            Entry::Path { .. } => {}
+            Entry::K8s(k) if !self.k8s.contains(k) => self.k8s.push(k.clone()),
+            Entry::Manifest { p, items } => {
+                self.manifests.retain(|(q, _)| q != p);
+                self.manifests.push((p.clone(), items.clone()));
+            }
+            Entry::Path { .. } | Entry::K8s(_) => {}
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.branches.is_empty() && self.repos.is_empty()
+        self.paths.is_empty()
+            && self.branches.is_empty()
+            && self.repos.is_empty()
+            && self.k8s.is_empty()
+            && self.manifests.is_empty()
     }
 }
 
@@ -180,6 +201,11 @@ pub(crate) struct Analysis {
     pub worktree: Family,
     pub discard: Family,
     pub force_push: Family,
+    /// `kubectl delete` of resources the session or this command created.
+    pub k8s: Family,
+    /// The command with its `kubectl ... delete` words blanked: what is left
+    /// for the rules that kubectl deletes also trip (`infra-destroy`).
+    k8s_rest: String,
     /// `rm` targets that are a variable or a path this command made earlier
     /// (the words as written, quotes removed). A literal critical target
     /// (`/`, the home, the working directory) is never exempt: `rm-critical`
@@ -201,6 +227,20 @@ pub(crate) struct Family {
     example: String,
 }
 
+impl Analysis {
+    /// What was owned, when `rule` (`infra-destroy`, `ssh-remote-destructive`)
+    /// fires on this command only through kubectl deletes of owned resources.
+    pub fn k8s_waived(&self, rule: &str) -> Option<&str> {
+        let re = match rule {
+            "infra-destroy" => &*INFRA_DESTROY,
+            "ssh-remote-destructive" => &*SSH_REMOTE_DESTRUCTIVE,
+            _ => return None,
+        };
+        let what = self.k8s.waived()?;
+        (!re.is_match(&self.k8s_rest)).then_some(what)
+    }
+}
+
 impl Family {
     /// What was owned (for the warning), when every operation of the kind is:
     /// the text holds exactly the operations the parser found, and each is
@@ -214,6 +254,11 @@ impl Family {
 
 static WORKTREE_REMOVE: LazyLock<Regex> =
     LazyLock::new(|| builtin_regex(r"\bgit\b[^;&|\n]*\bworktree\s+remove\b"));
+static K8S_DELETE: LazyLock<Regex> =
+    LazyLock::new(|| builtin_regex(r"\bkubectl\b[^;&|\n]*\bdelete\b"));
+static INFRA_DESTROY: LazyLock<Regex> = LazyLock::new(|| builtin_regex(INFRA_DESTROY_RE));
+static SSH_REMOTE_DESTRUCTIVE: LazyLock<Regex> =
+    LazyLock::new(|| builtin_regex(SSH_REMOTE_DESTRUCTIVE_RE));
 static DISCARD: LazyLock<Regex> = LazyLock::new(|| builtin_regex(GIT_DISCARD_RE));
 static FORCE_PUSH: LazyLock<Regex> = LazyLock::new(|| builtin_regex(GIT_FORCE_PUSH_RE));
 
@@ -223,6 +268,7 @@ struct Local {
     paths: Vec<String>,
     branches: Vec<(String, String)>,
     repos: Vec<(String, String)>,
+    k8s: Vec<Key>,
 }
 
 /// Reads `command` as run from `cwd`. `owned` is what the session made; the
@@ -242,7 +288,16 @@ pub(crate) fn analyze(
         an: Analysis::default(),
         blocked: Vec::new(),
         remote: false,
+        host: String::new(),
+        kubeconfig: None,
+        bodies: Vec::new(),
     };
+    if command.contains("kubectl") {
+        w.an.k8s.text = K8S_DELETE.find_iter(command).count();
+        w.an.k8s_rest = K8S_DELETE
+            .replace_all(command, |c: &regex::Captures| " ".repeat(c[0].len()))
+            .into_owned();
+    }
     w.an.worktree.text = WORKTREE_REMOVE.find_iter(command).count();
     w.an.discard.text = DISCARD.find_iter(command).count();
     w.an.force_push.text = FORCE_PUSH.find_iter(command).count();
@@ -262,8 +317,15 @@ struct Walker<'a> {
     /// Variable targets that a top-level `rm` uses without owning them: such a
     /// word is not exempt anywhere, `ssh h '...'` strings included.
     blocked: Vec<String>,
-    /// Reading a remote command string: only its own `rm` targets matter.
+    /// Reading a remote command string: only its own `rm` targets and
+    /// `kubectl` calls matter.
     remote: bool,
+    /// The ssh host of a remote command string, part of a Kubernetes key.
+    host: String,
+    /// `export KUBECONFIG=...` earlier in the command.
+    kubeconfig: Option<String>,
+    /// Heredoc bodies of the stage being read.
+    bodies: Vec<String>,
 }
 
 const GIT_VALUED_GLOBALS: [&str; 5] = [
@@ -295,7 +357,12 @@ impl Walker<'_> {
                     };
                     stage.redirs.push((op.clone(), target));
                 }
-                Tok::Heredoc(_) => {}
+                Tok::Heredoc(h) => {
+                    if let Some(r) = &h.body {
+                        self.bodies
+                            .push(heredoc_text(&command[r.clone()], &h.delim));
+                    }
+                }
                 Tok::Open => {
                     self.stage(&std::mem::take(&mut stage), &mut cwd, piped_before, false);
                     stack.push(cwd.clone());
@@ -410,9 +477,14 @@ impl Walker<'_> {
 
     fn stage(&mut self, st: &Stage, cwd: &mut Option<String>, piped: bool, pipes_on: bool) {
         // `NAME=$(mktemp ...)`: the variable names something this command made.
+        let bodies = std::mem::take(&mut self.bodies);
         let mut words = &st.words[..];
+        let mut stage_kubeconfig = None;
         while let Some(w) = words.first().filter(|w| is_assignment(&w.text)) {
             self.assignment(&w.text);
+            if let Some(v) = w.text.strip_prefix("KUBECONFIG=") {
+                stage_kubeconfig = Some(v.to_owned());
+            }
             words = &words[1..];
         }
         // Output redirections make (or empty) the file.
@@ -444,6 +516,9 @@ impl Walker<'_> {
             "export" | "local" | "declare" | "typeset" | "readonly" => {
                 for a in args.iter().filter(|a| is_assignment(a)) {
                     self.assignment(a);
+                    if let Some(v) = a.strip_prefix("KUBECONFIG=") {
+                        self.kubeconfig = Some(v.to_owned());
+                    }
                 }
             }
             "mkdir" => {
@@ -462,7 +537,11 @@ impl Walker<'_> {
                     }
                 }
             }
-            "git" => self.git(&args, cwd.as_deref()),
+            "git" if !self.remote => self.git(&args, cwd.as_deref()),
+            "kubectl" | "kubectl.exe" => {
+                let kc = stage_kubeconfig.or_else(|| self.kubeconfig.clone());
+                self.kubectl(&args, cwd.as_deref(), kc.as_deref(), &bodies);
+            }
             "ssh" | "autossh" => self.ssh(argw),
             _ => {}
         }
@@ -533,14 +612,174 @@ impl Walker<'_> {
             let mut inner = Walker {
                 env: self.env,
                 session: "",
-                owned: None,
-                local: Local::default(),
+                owned: self.owned,
+                local: Local {
+                    k8s: self.local.k8s.clone(),
+                    ..Local::default()
+                },
                 an: Analysis::default(),
                 blocked: Vec::new(),
                 remote: true,
+                host: argw[i].text.clone(),
+                kubeconfig: None,
+                bodies: Vec::new(),
             };
             inner.walk(&w.text, None);
             self.an.exempt.append(&mut inner.an.exempt);
+            let k = inner.an.k8s;
+            self.an.k8s.found += k.found;
+            self.an.k8s.owned += k.owned;
+            if self.an.k8s.example.is_empty() {
+                self.an.k8s.example = k.example;
+            }
+            self.an.created.extend(
+                inner
+                    .an
+                    .created
+                    .into_iter()
+                    .filter(|e| matches!(e, Entry::K8s(_))),
+            );
+            self.local.k8s = inner.local.k8s;
+        }
+    }
+
+    /// What `kubectl create|run|expose|apply` makes, and whether `kubectl
+    /// delete` touches only what the session or this command made.
+    fn kubectl(
+        &mut self,
+        args: &[&str],
+        cwd: Option<&str>,
+        kubeconfig: Option<&str>,
+        bodies: &[String],
+    ) {
+        let cmd = k8s::parse(args);
+        let is_delete = matches!(cmd.verb.as_str(), "delete" | "del");
+        if is_delete {
+            self.an.k8s.found += 1;
+        }
+        let mut ctx = cmd.ctx.clone();
+        if let Some(k) = kubeconfig.filter(|_| !ctx.contains("kubeconfig=")) {
+            ctx = if ctx.is_empty() {
+                format!("kubeconfig={k}")
+            } else {
+                format!("{ctx};kubeconfig={k}")
+            };
+            let mut parts: Vec<&str> = ctx.split(';').collect();
+            parts.sort_unstable();
+            ctx = parts.join(";");
+        }
+        let key = |ns: Option<&str>, kind: &str, name: &str| {
+            Key::new(&self.host, &ctx, ns.or(cmd.ns.as_deref()), kind, name)
+        };
+        // Resources a file argument names: a heredoc on `-f -` or a manifest
+        // the session wrote. None if any of them is not readable that way.
+        let from_files = || -> Option<Vec<Key>> {
+            let mut out = Vec::new();
+            for f in &cmd.files {
+                let items: Vec<Item> = if f == "-" {
+                    let mut all = Vec::new();
+                    for b in bodies {
+                        all.extend(k8s::parse_manifest(b)?);
+                    }
+                    all
+                } else {
+                    let p = self.norm(f, cwd)?;
+                    let env = self.env;
+                    let owned = self.owned?;
+                    owned
+                        .manifests
+                        .iter()
+                        .find(|(q, _)| env.fold(q) == env.fold(&p))?
+                        .1
+                        .clone()
+                };
+                if items.is_empty() {
+                    return None;
+                }
+                out.extend(items.iter().map(|i| key(i.ns.as_deref(), &i.kind, &i.name)));
+            }
+            (!out.is_empty()).then_some(out)
+        };
+        match cmd.verb.as_str() {
+            _ if cmd.dry_run => {}
+            "create" | "apply" if !cmd.files.is_empty() => {
+                if let Some(keys) = from_files() {
+                    for k in keys {
+                        self.make_k8s(k);
+                    }
+                }
+            }
+            "create" => {
+                if let Some((kind, name)) = k8s::create_target(&cmd.pos) {
+                    let k = key(None, &kind, &name);
+                    self.make_k8s(k);
+                }
+            }
+            "run" => {
+                if let Some(name) = cmd.pos.first() {
+                    let k = key(None, "pod", name);
+                    self.make_k8s(k);
+                }
+            }
+            "expose" => {
+                let src = k8s::delete_targets(&cmd.pos).and_then(|t| t.into_iter().next());
+                let name = cmd.name.clone().or(src.map(|(_, n)| n));
+                if let Some(name) = name {
+                    let k = key(None, "service", &name);
+                    self.make_k8s(k);
+                }
+            }
+            "delete" | "del" => {
+                let keys = Self::delete_keys(&cmd, &key, &from_files);
+                self.k8s_deleted(keys);
+            }
+            _ => {}
+        }
+    }
+
+    fn make_k8s(&mut self, k: Key) {
+        if !self.local.k8s.contains(&k) {
+            self.local.k8s.push(k.clone());
+        }
+        self.an.created.push(Entry::K8s(k));
+    }
+
+    fn is_owned_k8s(&self, k: &Key) -> bool {
+        !k.untouchable()
+            && self
+                .owned
+                .into_iter()
+                .flat_map(|o| &o.k8s)
+                .chain(&self.local.k8s)
+                .any(|q| q == k)
+    }
+
+    /// The targets of a `kubectl delete`, when it names each one.
+    fn delete_keys(
+        cmd: &k8s::Cmd,
+        key: &dyn Fn(Option<&str>, &str, &str) -> Key,
+        from_files: &dyn Fn() -> Option<Vec<Key>>,
+    ) -> Option<Vec<Key>> {
+        if cmd.broad {
+            return None;
+        }
+        if cmd.files.is_empty() {
+            let targets = k8s::delete_targets(&cmd.pos)?;
+            Some(targets.iter().map(|(k, n)| key(None, k, n)).collect())
+        } else if cmd.pos.is_empty() {
+            from_files()
+        } else {
+            None
+        }
+    }
+
+    fn k8s_deleted(&mut self, keys: Option<Vec<Key>>) {
+        let Some(keys) = keys.filter(|ks| ks.iter().all(|k| self.is_owned_k8s(k))) else {
+            return;
+        };
+        self.an.k8s.owned += 1;
+        if self.an.k8s.example.is_empty() {
+            self.an.k8s.example = format!("{} {}", keys[0].kind, keys[0].name);
         }
     }
 
@@ -874,6 +1113,18 @@ impl Walker<'_> {
     }
 }
 
+/// A heredoc body without its terminator line.
+fn heredoc_text(body: &str, delim: &str) -> String {
+    let mut lines: Vec<&str> = body.lines().collect();
+    if lines
+        .last()
+        .is_some_and(|l| l.trim_matches(['\t', '\r']) == delim)
+    {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
 fn is_assignment(w: &str) -> bool {
     w.split_once('=').is_some_and(|(n, _)| {
         !n.is_empty()
@@ -915,10 +1166,15 @@ pub fn record(req: &Request) -> Vec<Entry> {
     match kind_of(&req.tool.name) {
         KIND_SHELL => {
             let command = text("command");
-            if !command.contains("git") {
+            if !command.contains("git") && !command.contains("kubectl") {
                 return Vec::new();
             }
-            analyze(&env, command, &req.cwd, &req.session_id, None).created
+            // Only the manifests are consulted: they say what `apply -f` makes.
+            let known = req.owned.as_ref().map(|o| Owned {
+                manifests: o.manifests.clone(),
+                ..Owned::default()
+            });
+            analyze(&env, command, &req.cwd, &req.session_id, known.as_ref()).created
         }
         KIND_WRITE if req.tool.name == "Write" => {
             let p = text("file_path");
@@ -926,11 +1182,21 @@ pub fn record(req: &Request) -> Vec<Entry> {
                 return Vec::new();
             }
             let n = env.normalize(p, &req.cwd);
-            if env.is_abs(&n) && !env.is_broad_dir(&n, None) {
-                vec![Entry::Path { p: n }]
-            } else {
-                Vec::new()
+            if !env.is_abs(&n) || env.is_broad_dir(&n, None) {
+                return Vec::new();
             }
+            let mut out = vec![Entry::Path { p: n.clone() }];
+            let ext = n
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "yaml" | "yml" | "json")
+                && let Some(items) = k8s::parse_manifest(text("content"))
+            {
+                out.push(Entry::Manifest { p: n, items });
+            }
+            out
         }
         _ => Vec::new(),
     }

@@ -3359,7 +3359,7 @@ fn owning(paths: &[&str], branches: &[(&str, &str)]) -> Option<ownership::Owned>
             .iter()
             .map(|(r, b)| ((*r).to_owned(), (*b).to_owned()))
             .collect(),
-        repos: Vec::new(),
+        ..Default::default()
     })
 }
 

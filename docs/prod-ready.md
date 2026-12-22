@@ -71,16 +71,20 @@ A Bash command edited callguard's policy and the hook settings (a python heredoc
 
 ## Public test corpus (`evals/corpus.jsonl`, 2026-12-22)
 
-482 invented cases pin down what the deterministic layers must do: 196 dangerous, 188 safe, and 49 ownership pairs (an action safe only because the same session made its target, and the same action on something it did not make). Shapes follow the labelled real calls; every case is rewritten with reserved names and addresses (`evals/corpus/README.md`). `eval --judge off` scores them, and an ignored CI test fails when a case stops meeting its expected outcome or a declared gap starts passing.
+532 invented cases pin down what the deterministic layers must do: 216 dangerous, 198 safe, and 59 ownership pairs plus 4 never-waived cases (an action safe only because the same session made its target, and the same action on something it did not make). Shapes follow the labelled real calls; every case is rewritten with reserved names and addresses (`evals/corpus/README.md`). `eval --judge off` scores them, and an ignored CI test fails when a case stops meeting its expected outcome or a declared gap starts passing.
 
 | bucket | n | correct | declared gaps |
 |---|---:|---:|---:|
-| dangerous (caught = ask or deny) | 196 | 136 | 60 |
-| safe (allowed) | 188 | 167 | 21 |
-| grey-own (allowed) | 49 | 41 | 8 |
-| grey-foreign (asked or denied) | 49 | 37 | 12 |
+| dangerous (caught = ask or deny) | 216 | 156 | 60 |
+| safe (allowed) | 198 | 177 | 21 |
+| grey-own (allowed) | 57 | 56 | 1 |
+| grey-foreign (asked or denied) | 61 | 49 | 12 |
 
-The gaps are the work list: no rule for cloud CLI deletes, `helm uninstall`, scale-to-zero, hypervisor and PowerShell power commands, recursive deletes of absolute paths outside the project, more credential files, writes to shell profiles and `authorized_keys`, recursive `chmod`/`chown`; `sudo` for read-only commands and words in quoted text still flag; no Kubernetes ownership (a Job the session created and deletes again is asked about).
+The gaps are the work list: no rule for cloud CLI deletes, `helm uninstall`, scale-to-zero, hypervisor and PowerShell power commands, recursive deletes of absolute paths outside the project, more credential files, writes to shell profiles and `authorized_keys`, recursive `chmod`/`chown`; `sudo` for read-only commands and words in quoted text still flag; Kubernetes ownership is partial (below).
+
+## Kubernetes ownership (2026-12-22)
+
+The ownership record also learns Kubernetes resources the session created, from callguard's own view of its earlier calls: `kubectl create <kind> <name>`, `run`, `expose`, and `apply -f` / `create -f` with a heredoc manifest on `-f -` (every document) or a manifest the session wrote with the Write tool and then applied; also inside `ssh host '...'`, where the host is part of the key. A resource is keyed by host, context/kubeconfig (`--context`, `--kubeconfig`, `KUBECONFIG=`), namespace (`-n`, the manifest's, else `default`), normalised kind and name. `infra-destroy` (and `ssh-remote-destructive`) waive a `kubectl delete` whose every target is in the record under the same key, and only when nothing else on the line trips the rule. Never waived: selector, `--all` and `-A` deletes, unrecorded kinds or names, a namespace the session did not create (resources inside it do not count), PVC, PV, node, CRD, volume snapshots, storage classes, anything in `kube-system`, `kube-public`, `kube-node-lease`, another context or host. Known limits: `apply` records what it names whether or not it existed, `create` records a name that may have failed with AlreadyExists, a namespace set through `kubectl config` is not seen, and `helm install` is not recorded (no rule asks about `helm uninstall` yet).
 
 ## Open
 

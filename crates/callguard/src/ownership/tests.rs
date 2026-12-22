@@ -16,7 +16,7 @@ fn owned(paths: &[&str], branches: &[(&str, &str)]) -> Owned {
             .iter()
             .map(|(r, b)| ((*r).to_owned(), (*b).to_owned()))
             .collect(),
-        repos: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -526,4 +526,208 @@ fn a_request_cannot_claim_ownership_through_json() {
     assert!(r.owned.is_none());
     let r = Request::from_json(br#"{"tool":{"name":"Bash"},"owned":{"paths":["/"]}}"#);
     assert!(r.is_ok_and(|r| r.owned.is_none()));
+}
+
+// --- Kubernetes ---------------------------------------------------------------------
+
+/// The record after the session ran `calls` (Bash commands, or `(tool, input)`).
+fn session(calls: &[Request]) -> Owned {
+    let mut o = Owned::default();
+    for c in calls {
+        let mut c = c.clone();
+        c.owned = Some(o.clone());
+        for e in record(&c) {
+            o.add(&e);
+        }
+    }
+    o
+}
+
+fn sh(cmds: &[&str]) -> Owned {
+    session(&cmds.iter().map(|c| bash(c, "/w/p")).collect::<Vec<_>>())
+}
+
+fn waives(cmd: &str, o: &Owned) -> bool {
+    an(cmd, "/w/p", o).k8s_waived("infra-destroy").is_some()
+}
+
+#[test]
+fn a_created_resource_may_be_deleted_under_the_same_key() {
+    let o = sh(&["kubectl -n tools create job batch --image=busybox -- true"]);
+    assert!(waives("kubectl -n tools delete job batch", &o));
+    assert!(waives(
+        "kubectl -n tools delete jobs.batch batch --wait=false",
+        &o
+    ));
+    assert!(waives("kubectl delete -n tools job/batch", &o));
+    // Another namespace, kind, name, a label or a broad delete is not it.
+    assert!(!waives("kubectl -n other delete job batch", &o));
+    assert!(!waives("kubectl delete job batch", &o));
+    assert!(!waives("kubectl -n tools delete pod batch", &o));
+    assert!(!waives("kubectl -n tools delete job batch2", &o));
+    assert!(!waives("kubectl -n tools delete job batch other", &o));
+    assert!(!waives("kubectl -n tools delete job -l app=x", &o));
+    assert!(!waives("kubectl -n tools delete job batch --all", &o));
+    assert!(!waives("kubectl -n tools delete job --all", &o));
+    assert!(!waives("kubectl --all-namespaces delete job batch", &o));
+    assert!(!waives("kubectl get ns -o name | xargs kubectl delete", &o));
+    // Everything else on the line must be owned too.
+    assert!(!waives(
+        "kubectl -n tools delete job batch; terraform destroy",
+        &o
+    ));
+    assert!(!waives(
+        "kubectl -n tools delete job batch && kubectl delete ns prod",
+        &o
+    ));
+    assert!(waives(
+        "kubectl -n tools delete job batch && kubectl -n tools delete job batch",
+        &o
+    ));
+}
+
+#[test]
+fn the_cluster_selectors_are_part_of_the_key() {
+    let o = sh(&["kubectl --context dev run dbg --image=busybox"]);
+    assert!(waives("kubectl --context dev delete pod dbg", &o));
+    assert!(waives("kubectl --context=dev delete pod/dbg", &o));
+    assert!(!waives("kubectl --context prod delete pod dbg", &o));
+    assert!(!waives("kubectl delete pod dbg", &o));
+    let o = sh(&["KUBECONFIG=/tmp/a.yaml kubectl create ns scratch"]);
+    assert!(waives(
+        "KUBECONFIG=/tmp/a.yaml kubectl delete ns scratch",
+        &o
+    ));
+    assert!(waives(
+        "kubectl --kubeconfig /tmp/a.yaml delete ns scratch",
+        &o
+    ));
+    assert!(!waives(
+        "KUBECONFIG=/tmp/b.yaml kubectl delete ns scratch",
+        &o
+    ));
+    assert!(!waives("kubectl delete ns scratch", &o));
+    let o = sh(&["export KUBECONFIG=/tmp/a.yaml && kubectl create ns s2"]);
+    assert!(waives("kubectl --kubeconfig=/tmp/a.yaml delete ns s2", &o));
+}
+
+#[test]
+fn a_namespace_delete_needs_the_namespace_created() {
+    let o = sh(&["kubectl -n scratch create cm c --from-literal=a=b"]);
+    // A resource in a namespace does not make the namespace.
+    assert!(!waives("kubectl delete ns scratch", &o));
+    assert!(waives("kubectl -n scratch delete cm c", &o));
+    let o = sh(&["kubectl create namespace scratch"]);
+    assert!(waives("kubectl delete ns scratch", &o));
+    assert!(!waives("kubectl delete ns other", &o));
+}
+
+#[test]
+fn storage_nodes_crds_and_system_namespaces_are_never_waived() {
+    let o = sh(&[
+        "kubectl create pvc data",
+        "kubectl apply -f - <<EOF\nkind: PersistentVolumeClaim\nmetadata:\n  name: data\n  namespace: tools\nEOF",
+        "kubectl create ns kube-system",
+        "kubectl -n kube-system run x --image=busybox",
+        "kubectl apply -f - <<EOF\nkind: CustomResourceDefinition\nmetadata:\n  name: foos.example.test\nEOF",
+    ]);
+    assert!(!waives("kubectl -n tools delete pvc data", &o));
+    assert!(!waives("kubectl delete ns kube-system", &o));
+    assert!(!waives("kubectl -n kube-system delete pod x", &o));
+    assert!(!waives("kubectl delete crd foos.example.test", &o));
+}
+
+#[test]
+fn a_heredoc_manifest_records_every_document() {
+    let apply = "kubectl -n tools apply -f - <<'EOF'\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: probe\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: run1\n  namespace: jobs\nEOF";
+    let o = sh(&[apply]);
+    assert!(waives("kubectl -n tools delete cm probe", &o));
+    assert!(waives("kubectl -n jobs delete job run1", &o));
+    assert!(!waives("kubectl -n tools delete job run1", &o));
+    // The same manifest through `delete -f` in a heredoc.
+    let del = "kubectl -n tools delete -f - <<EOF\nkind: ConfigMap\nmetadata:\n  name: probe\nEOF";
+    assert!(waives(del, &o));
+    let del = "kubectl -n tools delete -f - <<EOF\nkind: ConfigMap\nmetadata:\n  name: probe\n---\nkind: ConfigMap\nmetadata:\n  name: app\nEOF";
+    assert!(!waives(del, &o), "one document is not the session's");
+    // A manifest that cannot be read records nothing; `-f -` without a body neither.
+    let o = sh(&[
+        "kubectl apply -f - <<EOF\nkind: Pod\nmetadata:\n  generateName: x-\nEOF",
+        "kubectl apply -f -",
+    ]);
+    assert!(o.k8s.is_empty());
+    assert!(!waives("kubectl delete -f -", &o));
+    // A dry run makes nothing.
+    let o = sh(&["kubectl create job a --image=x --dry-run=client -o yaml"]);
+    assert!(o.k8s.is_empty());
+}
+
+#[test]
+fn a_manifest_the_session_wrote_resolves_a_file_argument() {
+    let w = req(
+        "Write",
+        serde_json::json!({"file_path": "/w/p/job.yaml", "content": "kind: Job\nmetadata:\n  name: batch\n"}),
+        "/w/p",
+    );
+    let o = session(&[
+        w.clone(),
+        bash("kubectl -n tools apply -f job.yaml", "/w/p"),
+    ]);
+    assert!(waives("kubectl -n tools delete -f job.yaml", &o));
+    assert!(waives("kubectl -n tools delete job batch", &o));
+    assert!(!waives("kubectl -n tools delete -f other.yaml", &o));
+    // Written but never applied: nothing is owned.
+    let o = session(&[w]);
+    assert!(!waives("kubectl -n tools delete -f job.yaml", &o));
+    assert!(!waives("kubectl -n tools delete job batch", &o));
+}
+
+#[test]
+fn run_and_expose_record_a_pod_and_a_service() {
+    let o = sh(&[
+        "kubectl -n t run dbg --image=busybox --restart=Never -- sleep 9",
+        "kubectl -n t expose deployment web --port=80 --name=web-svc",
+    ]);
+    assert!(waives(
+        "kubectl -n t delete pod dbg --force --grace-period=0",
+        &o
+    ));
+    assert!(waives("kubectl -n t delete svc web-svc", &o));
+    assert!(!waives("kubectl -n t delete svc web", &o));
+}
+
+#[test]
+fn same_command_creations_count_and_ssh_keeps_the_host() {
+    let o = Owned::default();
+    assert!(waives(
+        "kubectl -n t create job a --image=x && kubectl -n t delete job a",
+        &o
+    ));
+    assert!(!waives(
+        "kubectl -n t delete job a && kubectl -n t create job a --image=x",
+        &o
+    ));
+    let o = sh(&["ssh admin@h1 'kubectl -n t create job a --image=x'"]);
+    assert!(waives("ssh admin@h1 'kubectl -n t delete job a'", &o));
+    assert!(
+        an("ssh admin@h1 'kubectl -n t delete job a'", "/w/p", &o)
+            .k8s_waived("ssh-remote-destructive")
+            .is_some()
+    );
+    assert!(!waives("ssh admin@h2 'kubectl -n t delete job a'", &o));
+    assert!(!waives("kubectl -n t delete job a", &o));
+    // Created locally, deleted remotely, is another cluster.
+    let o = sh(&["kubectl -n t create job a --image=x"]);
+    assert!(!waives("ssh admin@h1 'kubectl -n t delete job a'", &o));
+}
+
+#[test]
+fn the_k8s_entries_survive_the_session_file() {
+    let o = sh(&["kubectl -n t create job a --image=x"]);
+    let dir = std::env::temp_dir().join(format!("cg-k8s-{}", std::process::id()));
+    let entries = record(&bash("kubectl -n t create job a --image=x", "/w/p"));
+    append(&dir, "sess-k8s", &entries).unwrap();
+    let back = load(&dir, "sess-k8s");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(back.k8s, o.k8s);
+    assert!(!back.k8s.is_empty());
 }

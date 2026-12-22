@@ -746,9 +746,15 @@ impl Inner {
             let (family, rule) = match m.id.as_str() {
                 "git-discard" => (&own().discard, "git-discard"),
                 "git-force-push" => (&own().force_push, "git-force-push"),
+                "infra-destroy" => (&own().k8s, "infra-destroy"),
+                "ssh-remote-destructive" => (&own().k8s, "ssh-remote-destructive"),
                 _ => break,
             };
-            let Some(what) = family.waived() else { break };
+            let waived = match rule {
+                "infra-destroy" | "ssh-remote-destructive" => own().k8s_waived(rule),
+                _ => family.waived(),
+            };
+            let Some(what) = waived else { break };
             warns.push(format!(
                 "rule {rule} not applied: {what} was made by this session"
             ));
