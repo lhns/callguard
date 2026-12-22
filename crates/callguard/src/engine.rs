@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -368,12 +369,14 @@ impl Engine {
         // deadline (a stuck judge) cannot hold the call past the policy
         // deadline; the thread is left to finish on its own.
         let (tx, rx) = mpsc::channel();
-        let (worker, worker_req) = (Arc::clone(inner), req.clone());
+        let nah_ms = Arc::new(AtomicI64::new(0));
+        let (worker, worker_req, worker_nah) =
+            (Arc::clone(inner), req.clone(), Arc::clone(&nah_ms));
         let spawned = std::thread::Builder::new()
             .name("callguard-pipeline".into())
             .spawn(move || {
                 let out = panic::catch_unwind(AssertUnwindSafe(|| {
-                    worker.pipeline(&worker_req, t0 + deadline)
+                    worker.pipeline(&worker_req, t0 + deadline, &worker_nah)
                 }))
                 .unwrap_or_else(|p| {
                     Outcome::fallback(
@@ -399,15 +402,16 @@ impl Engine {
                 }
             },
         };
-        panic::catch_unwind(AssertUnwindSafe(|| inner.finish(req, out, start))).unwrap_or_else(
-            |p| {
-                // Last resort: finish itself panicked.
-                fallback_verdict(
-                    Some(req),
-                    &format!("internal error: {}", panic_message(&*p)),
-                )
-            },
-        )
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            inner.finish(req, out, start, nah_ms.load(Ordering::Relaxed))
+        }))
+        .unwrap_or_else(|p| {
+            // Last resort: finish itself panicked.
+            fallback_verdict(
+                Some(req),
+                &format!("internal error: {}", panic_message(&*p)),
+            )
+        })
     }
 }
 
@@ -455,7 +459,7 @@ impl Inner {
     }
 
     /// Applies shadow mode, the unattended rule, identity and logging.
-    fn finish(&self, req: &Request, out: Outcome, start: SystemTime) -> Verdict {
+    fn finish(&self, req: &Request, out: Outcome, start: SystemTime, nah_ms: i64) -> Verdict {
         let mut v = out.v.clone();
         v.schema = VERDICT_SCHEMA.into();
         v.v = 1;
@@ -504,13 +508,13 @@ impl Inner {
             .now()
             .duration_since(start)
             .map_or(0, |d| d.as_millis() as i64);
-        if let Err(e) = self.log(req, &v, &out) {
+        if let Err(e) = self.log(req, &v, &out, nah_ms) {
             v.warnings.push(format!("decision log: {e}"));
         }
         v
     }
 
-    fn log(&self, req: &Request, v: &Verdict, out: &Outcome) -> std::io::Result<()> {
+    fn log(&self, req: &Request, v: &Verdict, out: &Outcome, nah_ms: i64) -> std::io::Result<()> {
         let Some(logger) = &self.logger else {
             return Ok(());
         };
@@ -532,6 +536,7 @@ impl Inner {
             backend: v.backend.clone(),
             policy_rev: v.policy_rev.clone(),
             latency_ms: v.latency_ms,
+            nah_ms,
             unattended: req.unattended,
             input_tokens: out.in_tok,
             output_tokens: out.out_tok,
@@ -553,7 +558,7 @@ impl Inner {
 
     /// Runs builtin, nah, rules and llm in order; the first layer that decides
     /// wins (design section 4).
-    fn pipeline(&self, req: &Request, deadline: Instant) -> Outcome {
+    fn pipeline(&self, req: &Request, deadline: Instant, nah_ms: &AtomicI64) -> Outcome {
         if (!req.schema.is_empty() && req.schema != REQUEST_SCHEMA) || (req.v != 0 && req.v != 1) {
             return Outcome::fallback(req, "unsupported request schema");
         }
@@ -644,6 +649,7 @@ impl Inner {
             let timeout_ms = (nah.timeout_ms.max(0) as u64)
                 .min((left.as_millis() as u64).saturating_sub(NAH_MARGIN_MS))
                 .max(1);
+            let nah_started = Instant::now();
             let res = self.nah.decide(&NahRequest {
                 tool: req.tool.name.clone(),
                 input,
@@ -653,6 +659,7 @@ impl Inner {
                 budget_ms: nah.budget_ms.max(0) as u64,
                 timeout_ms,
             });
+            nah_ms.store(nah_started.elapsed().as_millis() as i64, Ordering::Relaxed);
             match res {
                 Err(e) => {
                     // No parse: the facts say so, so nothing later treats the

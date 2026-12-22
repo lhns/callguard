@@ -731,3 +731,60 @@ fn the_k8s_entries_survive_the_session_file() {
     assert_eq!(back.k8s, o.k8s);
     assert!(!back.k8s.is_empty());
 }
+
+#[test]
+fn a_manifest_the_shell_wrote_resolves_a_file_argument() {
+    let cat = "cat > job.yaml <<'EOF'\nkind: Job\nmetadata:\n  name: batch\nEOF";
+    let o = session(&[
+        bash(cat, "/w/p"),
+        bash("kubectl -n t apply -f job.yaml", "/w/p"),
+    ]);
+    assert!(waives("kubectl -n t delete job batch", &o));
+    let tee = "tee cm.yml <<EOF\nkind: ConfigMap\nmetadata:\n  name: c1\nEOF";
+    let o = session(&[
+        bash(tee, "/w/p"),
+        bash("kubectl -n t apply -f cm.yml", "/w/p"),
+    ]);
+    assert!(waives("kubectl -n t delete cm c1", &o));
+    let printf = "printf 'kind: ConfigMap\\nmetadata:\\n  name: c2\\n' > cm.yaml";
+    let o = session(&[
+        bash(printf, "/w/p"),
+        bash("kubectl -n t apply -f cm.yaml", "/w/p"),
+    ]);
+    assert!(waives("kubectl -n t delete cm c2", &o));
+    // Written, not applied: nothing owned. Appends and pipes record nothing.
+    let o = session(&[bash(cat, "/w/p")]);
+    assert!(!waives("kubectl -n t delete job batch", &o));
+    for c in [
+        "cat >> job.yaml <<'EOF'\nkind: Job\nmetadata:\n  name: batch\nEOF",
+        "tee -a job.yaml <<'EOF'\nkind: Job\nmetadata:\n  name: batch\nEOF",
+        "cat job.yaml | tee out.yaml",
+    ] {
+        let o = session(&[
+            bash(c, "/w/p"),
+            bash("kubectl -n t apply -f job.yaml", "/w/p"),
+        ]);
+        assert!(!waives("kubectl -n t delete job batch", &o), "{c}");
+    }
+    // Same command: write, apply, delete.
+    let one = format!("{cat}\nkubectl -n t apply -f job.yaml && kubectl -n t delete -f job.yaml");
+    assert!(waives(&one, &Owned::default()));
+}
+
+#[test]
+fn an_edit_that_is_a_whole_manifest_records_its_names_only() {
+    let edit = |new: &str| {
+        req(
+            "Edit",
+            serde_json::json!({"file_path": "/w/p/job.yaml", "old_string": "x", "new_string": new}),
+            "/w/p",
+        )
+    };
+    let apply = bash("kubectl -n t apply -f job.yaml", "/w/p");
+    let o = session(&[edit("kind: Job\nmetadata:\n  name: batch\n"), apply.clone()]);
+    assert!(waives("kubectl -n t delete job batch", &o));
+    assert!(!waives("kubectl -n t delete job other", &o));
+    let o = session(&[edit("replicas: 2"), apply]);
+    assert!(o.k8s.is_empty());
+    assert!(o.manifests.is_empty());
+}

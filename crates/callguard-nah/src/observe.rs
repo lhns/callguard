@@ -14,19 +14,26 @@
 //! callguard does not list, goes straight to nah-observe. If the config cannot
 //! be listed, the observation is refused: it comes back as an error, so
 //! coverage is partial and no allow rule can match.
+//!
+//! A recursive read (`grep -r .`, an unmatched glob that stands for the
+//! working directory) makes nah-observe open every file below it for its link
+//! count, which takes seconds in a large tree on a host with a file scanner.
+//! That walk gets [`WALK_BUDGET`]; past it the snapshot is reported incomplete,
+//! the same answer nah gets from a tree beyond its own entry limit.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use callguard::gitfilter;
 use callguard::hostmeta::{ExitFailure, exec_runner_without_git_env as run};
 use nah_proto::ctx::{AbsolutePath, Platform};
 use nah_proto::observation::{
-    GitStateObservation, GitUntrackedObservation, MAX_GIT_STATE_ENTRIES, Observation,
-    ObservationFact, ObservationFailure, ObservationQuery, ObservationRequest, ObservationValue,
-    Observed,
+    DescendantObservation, GitStateObservation, GitUntrackedObservation, MAX_GIT_STATE_ENTRIES,
+    Observation, ObservationFact, ObservationFailure, ObservationQuery, ObservationRequest,
+    ObservationValue, Observed,
 };
 
 /// nah-observe's own limit per git call.
@@ -53,9 +60,128 @@ pub(crate) fn host_platform() -> Platform {
     }
 }
 
+/// The most time the descendant walks of one request may take.
+const WALK_BUDGET: Duration = Duration::from_millis(400);
+
 /// Answers `request` for nah. `warnings` collects what the caller should tell
 /// the user.
 pub(crate) fn observe(
+    request: &ObservationRequest,
+    warnings: &RefCell<Vec<String>>,
+) -> Result<Observation, String> {
+    observe_bounded(request, warnings, WALK_BUDGET)
+}
+
+fn walks(q: &ObservationQuery) -> bool {
+    matches!(
+        q,
+        ObservationQuery::Path {
+            inspect_descendants: true,
+            ..
+        }
+    )
+}
+
+/// [`observe_all`] with the descendant walks held to `budget`. The request is
+/// answered without the walks first; the walks run on their own thread with the
+/// working directory, roots and guards they need, and a walk that is not back in time leaves its
+/// path's snapshot incomplete (an empty list, with entries unlisted).
+fn observe_bounded(
+    request: &ObservationRequest,
+    warnings: &RefCell<Vec<String>>,
+    budget: Duration,
+) -> Result<Observation, String> {
+    let walking: Vec<&ObservationQuery> = request.queries().iter().filter(|q| walks(q)).collect();
+    if walking.is_empty() {
+        return observe_all(request, warnings);
+    }
+    let light: Vec<ObservationQuery> = request
+        .queries()
+        .iter()
+        .map(|q| match q {
+            ObservationQuery::Path {
+                key,
+                requested,
+                cwd_key,
+                symlink_traversal,
+                ..
+            } if walks(q) => ObservationQuery::Path {
+                key: key.clone(),
+                requested: requested.clone(),
+                cwd_key: cwd_key.clone(),
+                inspect_descendants: false,
+                symlink_traversal: *symlink_traversal,
+            },
+            other => other.clone(),
+        })
+        .collect();
+    let light = ObservationRequest::new(request.version(), request.request_id(), light)
+        .map_err(|e| e.to_string())?;
+    let answered = observe_all(&light, warnings)?;
+
+    let heavy: Vec<ObservationQuery> = request
+        .queries()
+        .iter()
+        .filter(|q| {
+            walks(q)
+                || matches!(
+                    q,
+                    ObservationQuery::Cwd { .. }
+                        | ObservationQuery::Roots { .. }
+                        | ObservationQuery::ProjectGuards { .. }
+                )
+        })
+        .cloned()
+        .collect();
+    let heavy = ObservationRequest::new(request.version(), request.request_id(), heavy)
+        .map_err(|e| e.to_string())?;
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("callguard-walk".into())
+        .spawn(move || {
+            let _ = tx.send(nah_observe::fulfill_observation_request(&heavy));
+        });
+    let walked = match spawned {
+        Ok(_) => rx.recv_timeout(budget).ok().and_then(Result::ok),
+        Err(_) => None,
+    };
+    let mut facts = Vec::new();
+    for fact in answered.facts() {
+        let Some(q) = walking.iter().find(|q| q.key() == fact.query().key()) else {
+            facts.push(fact.clone());
+            continue;
+        };
+        let full = walked.as_ref().and_then(|w| {
+            w.facts()
+                .iter()
+                .find(|f| f.query().key() == q.key())
+                .map(|f| f.value().clone())
+        });
+        let value = match (full, fact.value()) {
+            (Some(v), _) => v,
+            (
+                None,
+                ObservationValue::Path {
+                    observed: Observed::Ok { value },
+                },
+            ) => {
+                let cut = DescendantObservation::new(Vec::new(), false)
+                    .map_err(|e| e.to_string())?
+                    .with_unlisted_entries();
+                ObservationValue::Path {
+                    observed: Observed::Ok {
+                        value: value.clone().with_descendants(cut),
+                    },
+                }
+            }
+            (None, other) => other.clone(),
+        };
+        facts.push(ObservationFact::new((*q).clone(), value).map_err(|e| e.to_string())?);
+    }
+    Observation::new(request.version(), request.request_id(), facts).map_err(|e| e.to_string())
+}
+
+fn observe_all(
     request: &ObservationRequest,
     warnings: &RefCell<Vec<String>>,
 ) -> Result<Observation, String> {
@@ -345,6 +471,65 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use nah_proto::ctx::SchemaVersion;
+    use nah_proto::observation::SymlinkTraversal;
+
+    fn walk_request(dir: &std::path::Path) -> ObservationRequest {
+        let cwd = absolute(dir).unwrap();
+        ObservationRequest::new(
+            SchemaVersion::V1,
+            "r",
+            vec![
+                ObservationQuery::Cwd {
+                    key: "cwd".into(),
+                    requested: cwd.clone(),
+                },
+                ObservationQuery::Roots {
+                    key: "roots".into(),
+                    cwd_key: "cwd".into(),
+                },
+                ObservationQuery::ProjectGuards {
+                    key: "pg".into(),
+                    roots_key: "roots".into(),
+                },
+                ObservationQuery::Path {
+                    key: "p".into(),
+                    requested: cwd.as_str().to_owned(),
+                    cwd_key: "cwd".into(),
+                    inspect_descendants: true,
+                    symlink_traversal: SymlinkTraversal::None,
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    fn descendants_of(o: &Observation) -> DescendantObservation {
+        let fact = o.facts().iter().find(|f| f.query().key() == "p").unwrap();
+        match fact.value() {
+            ObservationValue::Path {
+                observed: Observed::Ok { value },
+            } => value.descendants().cloned().expect("a snapshot"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_walk_in_time_is_complete_and_one_out_of_time_is_cut_not_missing() {
+        let dir = std::env::temp_dir().join(format!("cg-walk-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.txt"), "x").unwrap();
+        let req = walk_request(&dir);
+        let warnings = RefCell::new(Vec::new());
+        let d = descendants_of(&observe_bounded(&req, &warnings, Duration::from_secs(30)).unwrap());
+        assert!(d.complete());
+        assert_eq!(d.paths().len(), 1);
+        // Whatever the race with the thread, a snapshot is there, and when it
+        // is not the whole one it says so.
+        let d = descendants_of(&observe_bounded(&req, &warnings, Duration::ZERO).unwrap());
+        assert!(d.complete() || (d.unlisted_entries() && d.paths().is_empty()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
         let out = Command::new("git")

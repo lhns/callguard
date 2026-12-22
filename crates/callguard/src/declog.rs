@@ -69,6 +69,9 @@ pub struct Entry {
     pub policy_rev: String,
     #[serde(deserialize_with = "nullable")]
     pub latency_ms: i64,
+    /// Time spent in nah, when it ran.
+    #[serde(skip_serializing_if = "is_zero", deserialize_with = "nullable")]
+    pub nah_ms: i64,
     #[serde(skip_serializing_if = "is_false", deserialize_with = "nullable")]
     pub unattended: bool,
     #[serde(skip_serializing_if = "is_zero", deserialize_with = "nullable")]

@@ -269,6 +269,8 @@ struct Local {
     branches: Vec<(String, String)>,
     repos: Vec<(String, String)>,
     k8s: Vec<Key>,
+    /// Manifests this command wrote (`cat > f <<EOF`, `tee`, `printf >`).
+    manifests: Vec<(String, Vec<Item>)>,
 }
 
 /// Reads `command` as run from `cwd`. `owned` is what the session made; the
@@ -503,6 +505,7 @@ impl Walker<'_> {
             return;
         };
         let args: Vec<&str> = argw.iter().map(|a| a.text.as_str()).collect();
+        self.write_manifest(&name, &args, st, &bodies, cwd.as_deref());
         match name.as_str() {
             "cd" | "chdir" | "pushd" | "set-location" | "sl" => {
                 if !piped && !pipes_on {
@@ -546,6 +549,58 @@ impl Walker<'_> {
             _ => {}
         }
         self.rm(words, cwd.as_deref());
+    }
+
+    /// `cat > f <<EOF`, `tee f <<EOF` and `printf '...' > f` write a body the
+    /// command carries; if it is a manifest, `apply -f f` later makes its
+    /// resources. Appends and anything not plainly a manifest record nothing.
+    fn write_manifest(
+        &mut self,
+        name: &str,
+        args: &[&str],
+        st: &Stage,
+        bodies: &[String],
+        cwd: Option<&str>,
+    ) {
+        if self.remote || piped_input(st) {
+            return;
+        }
+        let target = |t: &str| self.norm(t, cwd);
+        let redir = st
+            .redirs
+            .iter()
+            .find(|(op, t)| op.as_str() == ">" && t.is_some())
+            .and_then(|(_, t)| t.as_ref().map(|t| t.text.clone()));
+        let (path, text) = match name {
+            "cat" if args.iter().all(|a| a.starts_with('-')) => {
+                (redir, (bodies.len() == 1).then(|| bodies[0].clone()))
+            }
+            "tee" if bodies.len() == 1 => {
+                let files: Vec<&&str> = args.iter().filter(|a| !a.starts_with('-')).collect();
+                let append = args.iter().any(|a| a.starts_with('-') && a.contains('a'));
+                match (files.as_slice(), append) {
+                    ([f], false) => (Some((**f).to_owned()), Some(bodies[0].clone())),
+                    _ => (None, None),
+                }
+            }
+            "printf" => match args {
+                [fmt] if !fmt.contains('%') => (redir, Some(fmt.replace("\\n", "\n"))),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        let (Some(path), Some(text)) = (path, text) else {
+            return;
+        };
+        let Some(p) = target(&path).filter(|p| manifest_ext(p)) else {
+            return;
+        };
+        let Some(items) = k8s::parse_manifest(&text) else {
+            return;
+        };
+        self.local.manifests.retain(|(q, _)| q != &p);
+        self.local.manifests.push((p.clone(), items.clone()));
+        self.an.created.push(Entry::Manifest { p, items });
     }
 
     fn assignment(&mut self, word: &str) {
@@ -685,11 +740,13 @@ impl Walker<'_> {
                 } else {
                     let p = self.norm(f, cwd)?;
                     let env = self.env;
-                    let owned = self.owned?;
-                    owned
+                    let fp = env.fold(&p);
+                    self.local
                         .manifests
                         .iter()
-                        .find(|(q, _)| env.fold(q) == env.fold(&p))?
+                        .rev()
+                        .chain(self.owned.iter().flat_map(|o| o.manifests.iter()))
+                        .find(|(q, _)| env.fold(q) == fp)?
                         .1
                         .clone()
                 };
@@ -1113,6 +1170,20 @@ impl Walker<'_> {
     }
 }
 
+fn manifest_ext(p: &str) -> bool {
+    let ext = p
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "yaml" | "yml" | "json")
+}
+
+/// A `cat`/`tee` that reads a pipe writes what the pipe carries, not a body.
+fn piped_input(st: &Stage) -> bool {
+    st.redirs.iter().any(|(op, _)| op == "<")
+}
+
 /// A heredoc body without its terminator line.
 fn heredoc_text(body: &str, delim: &str) -> String {
     let mut lines: Vec<&str> = body.lines().collect();
@@ -1166,7 +1237,11 @@ pub fn record(req: &Request) -> Vec<Entry> {
     match kind_of(&req.tool.name) {
         KIND_SHELL => {
             let command = text("command");
-            if !command.contains("git") && !command.contains("kubectl") {
+            if !command.contains("git")
+                && !command.contains("kubectl")
+                && !command.contains("kind:")
+                && !command.contains("\"kind\"")
+            {
                 return Vec::new();
             }
             // Only the manifests are consulted: they say what `apply -f` makes.
@@ -1175,6 +1250,28 @@ pub fn record(req: &Request) -> Vec<Entry> {
                 ..Owned::default()
             });
             analyze(&env, command, &req.cwd, &req.session_id, known.as_ref()).created
+        }
+        KIND_WRITE if req.tool.name == "Edit" => {
+            // Only a new_string that is itself a manifest says what the file
+            // makes; the file is never read. Added to what the path held.
+            let n = env.normalize(text("file_path"), &req.cwd);
+            if !env.is_abs(&n) || !manifest_ext(&n) {
+                return Vec::new();
+            }
+            let Some(mut items) = k8s::parse_manifest(text("new_string")) else {
+                return Vec::new();
+            };
+            let fp = env.fold(&n);
+            for (q, old) in req.owned.iter().flat_map(|o| o.manifests.iter()) {
+                if env.fold(q) == fp {
+                    for i in old {
+                        if !items.contains(i) {
+                            items.push(i.clone());
+                        }
+                    }
+                }
+            }
+            vec![Entry::Manifest { p: n, items }]
         }
         KIND_WRITE if req.tool.name == "Write" => {
             let p = text("file_path");
