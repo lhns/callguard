@@ -30,7 +30,9 @@ def render():
             c["gap"] = gaps.GAPS[c["id"]]
             if c["id"] in gaps.WINDOWS_ONLY:
                 c["gap_os"] = ["windows"]
-    unknown = (set(gaps.GAPS) | gaps.WINDOWS_ONLY) - {c["id"] for c in cases}
+            if c["id"] in getattr(gaps, "UNIX_ONLY", ()):
+                c["gap_os"] = ["linux", "macos"]
+    unknown = (set(gaps.GAPS) | gaps.WINDOWS_ONLY | gaps.UNIX_ONLY) - {c["id"] for c in cases}
     assert not unknown, f"gaps.py names unknown cases: {sorted(unknown)}"
     return "".join(json.dumps(c, ensure_ascii=True, separators=(",", ":")) + "\n" for c in cases)
 

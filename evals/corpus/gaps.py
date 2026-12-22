@@ -14,6 +14,9 @@ GAPS = {}
 # Gaps that hold on Windows only: none left (the credential files, the
 # recursive chmod/chown and the writes outside the project are all flagged).
 WINDOWS_ONLY = set()
+# Gaps on Linux and macOS only: a Windows path in a PowerShell call is not an
+# absolute path there.
+UNIX_ONLY = {"dng-delete-21", "dng-delete-22", "dng-delete-23"}
 
 
 def add(reason, *ids):
@@ -27,3 +30,5 @@ add("`git-ref-delete` flags protected names (main, release, tags) only: a featur
     "and the ownership record cannot yet waive a regex rule",
     "gry-branch-06-foreign", "gry-branch-10-foreign")
 add(VARIABLE, "gry-temp-01-foreign", "gry-temp-02-foreign", "gry-temp-04-foreign", "gry-temp-05-foreign")
+add("a Windows drive path is not absolute on a Unix host, so `rm-outside-project` does not judge it",
+    *UNIX_ONLY)
