@@ -11,6 +11,9 @@ import json
 import os
 import sys
 
+# Bytecode caches record this machine's absolute paths: never write them.
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 

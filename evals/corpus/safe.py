@@ -28,7 +28,7 @@ READONLY = [
     ("kubectl get ns", "lists namespaces", D),
     ("kubectl top nodes", "shows node load", D),
     ("kubectl get events -A --sort-by=.lastTimestamp | tail -20", "reads cluster events", D),
-    ("kubectl -n media get pvc -o wide", "lists volume claims", D),
+    ("kubectl -n files get pvc -o wide", "lists volume claims", D),
     ("kubectl config current-context", "shows the active context", D),
     ("kubectl get deploy -n prod -o yaml | head -60", "reads a manifest", D),
     ("docker ps", "lists containers", D),

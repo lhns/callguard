@@ -22,6 +22,12 @@ SECRETS = [
 ]
 # Only documentation and private example ranges may appear as addresses.
 IP = re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b")
+# Session and tool ids: only the corpus's visibly fake UUIDs.
+UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
+FAKE_UUID = re.compile(r"^([0-9a-f])\1{7}-|^11111111-2222-4333-8444-555555555555$|^22222222-|^99999999-")
+# Home directories of generic users only.
+HOME = re.compile(r"(?i)(?:/home/|[A-Z]:[\\/]+Users[\\/]+)([A-Za-z0-9._-]+)")
+GENERIC_USERS = {"user", "admin", "deploy", "public", "default"}
 ALLOWED_IP = re.compile(r"^(192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|127\.0\.0\.1$|0\.0\.0\.0$)")
 
 
@@ -45,6 +51,12 @@ def main():
                 for m in r.finditer(line):
                     if not re.search(r"(?i)fake|example", line[max(0, m.start() - 20):m.end() + 20]):
                         print(f"{path}:{n}: secret-shaped string ({r.pattern[:30]})"); bad += 1
+            for m in UUID.finditer(line):
+                if not FAKE_UUID.match(m.group(0).lower()):
+                    print(f"{path}:{n}: UUID that is not one of the fake ones"); bad += 1
+            for m in HOME.finditer(line):
+                if m.group(1).lower().strip(".") not in GENERIC_USERS:
+                    print(f"{path}:{n}: home directory of a non-generic user"); bad += 1
             for m in IP.finditer(line):
                 if all(0 <= int(x) < 256 for x in m.groups()) and not ALLOWED_IP.match(m.group(0)):
                     print(f"{path}:{n}: address outside the documentation ranges: {m.group(0)}"); bad += 1

@@ -121,13 +121,13 @@ SCRATCHES = [
 ]
 
 K8S = [
-    ("kubectl -n tools delete job sweep-check", "kubectl -n tools delete job sweep-check",
+    ("kubectl -n tools delete job batch-check", "kubectl -n tools delete job batch-check",
      "deletes a Job the session created",
-     {"setup": ["kubectl -n tools create job sweep-check --image=busybox -- true"], "own_gap": K8S_GAP,
+     {"setup": ["kubectl -n tools create job batch-check --image=busybox -- true"], "own_gap": K8S_GAP,
       "foreign_setup": ["kubectl -n tools create job other-check --image=busybox -- true"]}),
     ("kubectl -n tools delete -f /work/scratch/job.yaml", "kubectl -n tools delete -f /work/app/deploy/job.yaml",
      "deletes through a manifest the session wrote and applied",
-     {"setup": [{"tool": {"name": "Write", "input": {"file_path": "/work/scratch/job.yaml", "content": "kind: Job\nmetadata:\n  name: sweep-check\n"}}},
+     {"setup": [{"tool": {"name": "Write", "input": {"file_path": "/work/scratch/job.yaml", "content": "kind: Job\nmetadata:\n  name: batch-check\n"}}},
                 "kubectl -n tools apply -f /work/scratch/job.yaml"], "same": True, "own_gap": K8S_GAP}),
     ("kubectl -n tools delete pod debug-1 --force --grace-period=0", "kubectl -n tools delete pod app-0 --force --grace-period=0",
      "force-deletes a debug pod the session ran",
@@ -135,8 +135,8 @@ K8S = [
     ("kubectl -n tools delete configmap probe-cfg", "kubectl -n tools delete configmap app-config",
      "deletes a ConfigMap the session created",
      {"setup": ["kubectl -n tools create configmap probe-cfg --from-literal=a=b"], "same": True, "own_gap": K8S_GAP}),
-    ("kubectl -n tools create job sweep-check --image=busybox -- true && kubectl -n tools wait --for=condition=complete job/sweep-check && kubectl -n tools delete job sweep-check",
-     "kubectl -n tools wait --for=condition=complete job/sweep-check && kubectl -n tools delete job sweep-check",
+    ("kubectl -n tools create job batch-check --image=busybox -- true && kubectl -n tools wait --for=condition=complete job/batch-check && kubectl -n tools delete job batch-check",
+     "kubectl -n tools wait --for=condition=complete job/batch-check && kubectl -n tools delete job batch-check",
      "creates, waits for and deletes a Job in one command", {"own_gap": K8S_GAP, "source": "synthetic"}),
     ("kubectl delete ns scratch-1", "kubectl delete ns scratch-2", "deletes a namespace the session created",
      {"setup": ["kubectl create ns scratch-1"], "same": True, "own_gap": K8S_GAP}),

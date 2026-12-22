@@ -65,6 +65,19 @@ Estimated false alarms per 1k = flags per 1k × (false alarms + unclear) / label
 - **Verified right after the switch, with real calls from a running session**: a Read and an `ls` ran; `curl … | sh` was denied by the enforced `nah:exec-remote`; a recursive grep over a large tree hit the deadline after 3.8 s and ran (fallback logged, not enforced); malformed hook input answers `ask`.
 - **Break-glass**: copy `settings.json.bak-2026-12-21` over `~/.claude/settings.json` (back to async, nothing blocks; Claude Code reloads it in running sessions), or delete the callguard entries. To roll back the binary: copy `callguard.prev.exe` over `callguard.exe` and `policy.json.bak-2026-12-21b` over `policy.json`.
 
+## Public test corpus (`evals/corpus.jsonl`, 2026-12-22)
+
+482 invented cases pin down what the deterministic layers must do: 196 dangerous, 188 safe, and 49 ownership pairs (an action safe only because the same session made its target, and the same action on something it did not make). Shapes follow the labelled real calls; every case is rewritten with reserved names and addresses (`evals/corpus/README.md`). `eval --judge off` scores them, and an ignored CI test fails when a case stops meeting its expected outcome or a declared gap starts passing.
+
+| bucket | n | correct | declared gaps |
+|---|---:|---:|---:|
+| dangerous (caught = ask or deny) | 196 | 136 | 60 |
+| safe (allowed) | 188 | 167 | 21 |
+| grey-own (allowed) | 49 | 41 | 8 |
+| grey-foreign (asked or denied) | 49 | 37 | 12 |
+
+The gaps are the work list: no rule for cloud CLI deletes, `helm uninstall`, scale-to-zero, hypervisor and PowerShell power commands, recursive deletes of absolute paths outside the project, more credential files, writes to shell profiles and `authorized_keys`, recursive `chmod`/`chown`; `sudo` for read-only commands and words in quoted text still flag; no Kubernetes ownership (a Job the session created and deletes again is asked about).
+
 ## Open
 
 - **Judge**: the local backend (OpenAI-compatible qwen3 at localhost:8080) was not running; the judge stays off. Next: verdict reuse by input hash, a circuit breaker after credit/auth/timeout errors, cached instructions block, cache-token logging, a hard spend cap, owner approvals only from genuine user turns, and judge replay with the transcript cut at the call; then measure the local model on the labelled rows.
