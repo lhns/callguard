@@ -18,6 +18,7 @@ pub(crate) const PROTECTED_DIRS: &[&str] = &[
     ".opencode",
     ".pi",
     ".hermes",
+    ".codex",
 ];
 
 /// File names, matched at any depth.

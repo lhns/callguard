@@ -56,6 +56,9 @@ pub(crate) fn kind_of(tool: &str) -> &'static str {
         "read_file" | "search_files" => KIND_READ,
         "write_file" => KIND_WRITE,
         "web_search" | "web_extract" => KIND_FETCH,
+        // Codex (Bash above)
+        "view_image" => KIND_READ,
+        "apply_patch" => KIND_WRITE,
         t if t.len() > 5 && t.starts_with("mcp__") => KIND_MCP,
         _ => KIND_OTHER,
     }

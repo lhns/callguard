@@ -17,6 +17,9 @@ use crate::fallback::{fallback_verdict, panic_message};
 use crate::handback::{self, Review, SubagentReport};
 use crate::io_util::{MAX_INPUT, read_capped};
 use crate::json_text;
+mod codex;
+pub use codex::codex;
+
 use crate::schema::{
     Decision, LAYER_FALLBACK, REQUEST_SCHEMA, Request, ToolCall, Transcript, VERDICT_SCHEMA,
     Verdict,
@@ -50,6 +53,9 @@ pub struct Options {
     /// Claude only: review sub-agent reports in `permission_mode` auto too
     /// (`--review-in-auto`); Claude reviews them itself there.
     pub review_in_auto: bool,
+    /// Codex only: the session's directory (Codex starts its hooks there),
+    /// which decides the project. None = the call's `cwd` does.
+    pub session_dir: Option<std::path::PathBuf>,
 }
 
 /// Reviews a sub-agent's report (Claude's `PostToolUse` on `Agent`/`Task`).
@@ -263,7 +269,7 @@ fn is_advisory_event(body: &[u8]) -> bool {
 }
 
 /// Runs `adapter`, which gets `err_out`. A panic is exit 2, the one non-zero
-/// exit that blocks the call for Claude and Hermes; except when the adapter
+/// exit that blocks the call for Claude, Hermes and Codex; except when the adapter
 /// has marked the event `advisory`, which has nothing to block: exit 0.
 fn blocking_on_panic(
     err_out: &mut dyn Write,
